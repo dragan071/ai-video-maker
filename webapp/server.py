@@ -9,8 +9,9 @@ import socket
 import uuid
 import warnings
 from contextlib import asynccontextmanager
+from ipaddress import ip_address
 from pathlib import Path
-from typing import Literal
+from typing import Annotated, Literal
 from urllib.parse import urlsplit
 
 from fastapi import Depends, FastAPI, HTTPException, Request
@@ -28,8 +29,10 @@ from webapp.storage import Store
 
 STATIC = Path(__file__).parent / "static"
 MAX_UPLOAD = 20 * 1024 * 1024
+MAX_VIDEO = 50 * 1024 * 1024
 Image.MAX_IMAGE_PIXELS = 25_000_000
 Provider = Literal["openrouter", "grok", "google"]
+UploadId = Annotated[str, Field(pattern=r"^[a-f0-9]{32}$")]
 
 
 def local_addresses() -> list[str]:
@@ -55,13 +58,21 @@ class KeyChange(Body):
 class Generation(Body):
     provider: Provider
     model: str = Field(min_length=1, max_length=150)
-    mode: Literal["text", "image"]
+    mode: Literal["text", "image", "references", "video"]
     prompt: str = Field(min_length=1, max_length=10000)
     duration: int = Field(ge=1, le=300, strict=True)
     resolution: str = Field(min_length=1, max_length=20)
     aspect_ratio: str = Field(min_length=1, max_length=20)
     audio: Literal["auto", "on", "off"] = "auto"
-    image_id: str | None = Field(default=None, pattern=r"^[a-f0-9]{32}$")
+    image_id: UploadId | None = None
+    image_ids: list[UploadId] = Field(default_factory=list, max_length=4)
+    video_id: UploadId | None = None
+    video_url: str | None = Field(default=None, max_length=2000)
+    task: Literal["generate", "edit", "extend"] = "generate"
+
+
+class ClearLibrary(Body):
+    keys: bool = False
 
 
 def save_image(store: Store, user_id: str, content: bytes):
@@ -88,6 +99,48 @@ def save_image(store: Store, user_id: str, content: bytes):
                 "width": image.width, "height": image.height}
     except (UnidentifiedImageError, OSError, Image.DecompressionBombError, Image.DecompressionBombWarning):
         raise ValueError("The image is unreadable or too large. Choose a smaller PNG, JPEG or WebP.") from None
+
+
+def validate_video_url(value: str):
+    if any(char.isspace() for char in value):
+        raise ValueError("Enter a public HTTPS video URL without spaces.")
+    try:
+        parsed = urlsplit(value)
+        host = parsed.hostname
+    except ValueError:
+        raise ValueError("Enter a public HTTPS video URL.") from None
+    if parsed.scheme != "https" or not host or parsed.username or parsed.password:
+        raise ValueError("Enter a public HTTPS video URL.")
+    host = host.rstrip(".").lower()
+    if host == "localhost" or host.endswith(".localhost") or host.endswith(".local"):
+        raise ValueError("Enter a public HTTPS video URL, not a local address.")
+    try:
+        address = ip_address(host)
+    except ValueError:
+        return
+    if not address.is_global:
+        raise ValueError("Enter a public HTTPS video URL, not a private address.")
+
+
+def save_video(store: Store, user_id: str, content: bytes):
+    if len(content) < 12:
+        raise ValueError("Choose an MP4 or WebM video.")
+    if b"ftyp" in content[:32]:
+        extension, mime = ".mp4", "video/mp4"
+    elif content[:4] == b"\x1a\x45\xdf\xa3":
+        extension, mime = ".webm", "video/webm"
+    else:
+        raise ValueError("Choose an MP4 or WebM video.")
+    video_id = uuid.uuid4().hex
+    filename = video_id + extension
+    destination = store.root / "uploads" / filename
+    destination.write_bytes(content)
+    if destination.stat().st_size > MAX_VIDEO:
+        destination.unlink(missing_ok=True)
+        raise ValueError("Choose a video smaller than 50 MB.")
+    store.add_upload(user_id, video_id, filename, mime)
+    return {"id": video_id, "url": f"/api/uploads/{video_id}", "kind": "video",
+            "mime": mime, "bytes": len(content)}
 
 
 def create_app(data_dir: Path | None = None, *, start_worker: bool = True,
@@ -147,11 +200,16 @@ def create_app(data_dir: Path | None = None, *, start_worker: bool = True,
             if not secrets.compare_digest(request.headers.get("x-csrf-token", ""), csrf):
                 return reject("Server restarted. Reload the page.", 403, path)
             length = request.headers.get("content-length")
-            limit = MAX_UPLOAD if path == "/api/uploads" else 64 * 1024
+            if path == "/api/uploads/videos":
+                limit = MAX_VIDEO
+            elif path == "/api/uploads":
+                limit = MAX_UPLOAD
+            else:
+                limit = 64 * 1024
             if length and (not length.isdigit() or int(length) > limit):
                 return reject("The upload or request is too large.", 413, path)
             # JSON requests are bounded even when sent with chunked transfer.
-            if path != "/api/uploads":
+            if path not in ("/api/uploads", "/api/uploads/videos"):
                 chunks = bytearray()
                 async for chunk in request.stream():
                     chunks.extend(chunk)
@@ -208,6 +266,15 @@ def create_app(data_dir: Path | None = None, *, start_worker: bool = True,
                 raise HTTPException(413, "Choose an image smaller than 20 MB.")
         return await run_in_threadpool(save_image, store, user["id"], bytes(content))
 
+    @app.post("/api/uploads/videos", status_code=201)
+    async def upload_video(request: Request, user=Depends(current_user)):
+        content = bytearray()
+        async for chunk in request.stream():
+            content.extend(chunk)
+            if len(content) > MAX_VIDEO:
+                raise HTTPException(413, "Choose a video smaller than 50 MB.")
+        return await run_in_threadpool(save_video, store, user["id"], bytes(content))
+
     @app.get("/api/uploads/{image_id}")
     def image(image_id: str, user=Depends(current_user)):
         upload = store.upload(user["id"], image_id)
@@ -221,18 +288,51 @@ def create_app(data_dir: Path | None = None, *, start_worker: bool = True,
         params["prompt"] = params["prompt"].strip()
         if not params["prompt"]:
             raise ValueError("Describe the video you want to create.")
-        catalog.validate(params)
-        if params["mode"] == "image":
-            if not params["image_id"] or not store.upload(user["id"], params["image_id"]):
-                raise ValueError("Upload a source image first.")
-        else:
+        params["image_ids"] = list(dict.fromkeys(params["image_ids"]))
+        params["video_url"] = (params.get("video_url") or "").strip() or None
+        mode = params["mode"]
+        if mode != "image":
             params["image_id"] = None
+        if mode != "references":
+            params["image_ids"] = []
+        if mode != "video":
+            params["video_id"] = None
+            params["video_url"] = None
+            params["task"] = "generate"
+        catalog.validate(params)
+        if mode == "image":
+            upload = store.upload(user["id"], params["image_id"]) if params["image_id"] else None
+            if not upload or not upload["mime"].startswith("image/"):
+                raise ValueError("Upload a source image first.")
+        elif mode == "references":
+            if not params["image_ids"]:
+                raise ValueError("Upload between 1 and 4 reference images.")
+            for upload_id in params["image_ids"]:
+                upload = store.upload(user["id"], upload_id)
+                if not upload or not upload["mime"].startswith("image/"):
+                    raise ValueError("Upload reference images first.")
+        elif mode == "video":
+            if params["video_id"] and params["video_url"]:
+                raise ValueError("Choose either an uploaded video or a public video URL.")
+            if params["video_url"]:
+                validate_video_url(params["video_url"])
+            if params["video_id"]:
+                upload = store.upload(user["id"], params["video_id"])
+                if not upload or not upload["mime"].startswith("video/"):
+                    raise ValueError("Upload a reference video first.")
+            elif not params["video_url"]:
+                raise ValueError("Upload a video or paste a public HTTPS video URL first.")
         key = store.get_key(user["id"], params["provider"])
         if not key:
             raise ValueError("Add your API key for this provider in Settings first.")
         job_id = store.create_job(user["id"], params, key)
         worker.wakeup.set()
         return store.public_job(store.job(user["id"], job_id))
+
+    @app.post("/api/library/clear")
+    def clear_library(body: ClearLibrary, user=Depends(current_user)):
+        keys = store.clear_library(user["id"], clear_keys=body.keys)
+        return {"ok": True, "keys": keys}
 
     @app.get("/api/jobs")
     def jobs(user=Depends(current_user)):

@@ -1,6 +1,6 @@
 # AI Video Maker
 
-Create videos with the **OpenRouter**, **xAI / Grok Imagine** or **Google Gemini Omni Flash** API. Type a prompt or pick your own image, and the app waits for the result and saves the MP4.
+Create videos with the **OpenRouter**, **xAI / Grok Imagine** or **Google Gemini Omni Flash** API. Type a prompt, pick your own images, or use a reference video, and the app waits for the result and saves the MP4.
 
 This repository contains one interface: a responsive **local web studio** for your computer and phone on the same local network.
 
@@ -10,11 +10,14 @@ This repository contains one interface: a responsive **local web studio** for yo
 - responsive layout for desktop and phone browsers
 - **OpenRouter**, **xAI / Grok** (direct) and **Google / Gemini** (direct)
 - **text → video** and **image → video**
+- **reference images** (up to four images as visual guidance) through OpenRouter
+- **video → video** through OpenRouter: generate from a reference clip, edit a clip, or extend a clip
 - provider API keys saved from Settings and encrypted at rest
 - uploads, jobs, previews and downloads stored on the server
 - jobs continue while the server runs; closing the browser tab does not stop generation
 - up to four active jobs in the shared workspace
 - restart recovery resumes requests that already have a saved provider ID
+- **Clear library** in Settings removes jobs, videos and uploads, optionally including saved keys
 - MP4 validation before a video is offered for playback or download
 
 > **No-login shared workspace:** this edition has no accounts. Anyone who can open the studio on your LAN shares the same API keys, credit and video library. Use it only on a trusted network. Add a firewall rule only for the network you trust.
@@ -72,10 +75,15 @@ sudo firewall-cmd --reload
    - **OpenRouter:** [openrouter.ai/settings/keys](https://openrouter.ai/settings/keys)
    - **xAI / Grok:** [console.x.ai](https://console.x.ai/)
    - **Google / Gemini:** [Google AI Studio](https://aistudio.google.com/apikey)
-2. Go to **Create**, choose **Text → video** or **Image → video**, and write a prompt. For an image, PNG, JPEG and WebP files up to 20 MB are accepted; uploaded images are re-encoded to PNG and metadata such as EXIF/GPS is removed.
-3. Choose the provider, model, duration, resolution, aspect ratio and audio option. Choices follow the selected model's capabilities. OpenRouter model capabilities are loaded from OpenRouter and cached; **Refresh OpenRouter models** in Settings updates the catalog.
+2. Go to **Create** and choose a mode:
+   - **Text → video**: write a prompt.
+   - **Image → video**: upload one image and describe how it should move. PNG, JPEG and WebP files up to 20 MB are accepted; uploaded images are re-encoded to PNG and metadata such as EXIF/GPS is removed.
+   - **Reference images**: add up to four images that guide character, style or composition, then prompt the scene. Available on OpenRouter models that advertise image input.
+   - **Video → video**: upload a clip or paste a public HTTPS video URL, then choose **Generate / reference**, **Edit video** or **Extend video** depending on the model. Local uploads accept MP4 or WebM up to 50 MB. Because OpenRouter accepts base64 video data URLs only for Gemini Omni models, local video upload is offered for those models; other video-capable OpenRouter models need a publicly accessible HTTPS video URL.
+3. Choose the provider, model, duration, resolution, aspect ratio and audio option. Choices follow the selected model's capabilities. **Reference images** and **Video → video** are currently OpenRouter only; direct xAI/Grok and Google/Gemini remain text and single-image modes. OpenRouter model capabilities are loaded from OpenRouter and cached; **Refresh OpenRouter models** in Settings updates the catalog.
 4. Press **Generate video**. You can close the tab or lock your phone; the server keeps working while it is running.
 5. Watch or download the result in **Create** or **Library**. Use **Resume** when a failed request still has a recoverable provider job.
+6. Use **Clear library** in Settings to delete all jobs, generated videos and uploads. Tick **Also remove saved API keys** if you also want to disconnect every provider; this cannot be undone.
 
 Google URI delivery keeps the generated file on Google until it expires; the studio downloads and saves a local copy as soon as it is ready. OpenRouter and xAI download URLs are temporary, which is why the studio saves a local MP4 promptly. The background worker processes one job at a time, so a long direct Google submission can delay the next queued job; up to four jobs can still be queued.
 
@@ -88,13 +96,13 @@ data/
   studio.sqlite3      local workspace, encrypted provider keys, uploads and job history
   secret.key          encryption key for saved provider keys
   model-catalog.json  cached OpenRouter model capabilities
-  uploads/            re-encoded source images
+  uploads/            re-encoded source images and uploaded reference videos
   videos/             completed MP4 files
 ```
 
 - Provider API keys are encrypted in SQLite with Fernet using `data/secret.key`. Keys are never returned to the browser after saving; Settings only reports whether each provider is connected.
 - The shared workspace means any LAN visitor can generate videos with the saved keys and spend provider credit. Remove a key in **Settings** when you no longer want it available.
-- Prompts and source images are sent to the chosen provider. Generated videos are stored on the computer running the studio. A source image is removed from `data/uploads/` when the last job using it is deleted; images uploaded but never used in a job remain until you clear `data/uploads/`.
+- Prompts, source images and reference videos (uploaded or linked by URL) are sent to the chosen provider. Generated videos are stored on the computer running the studio. A source image or video is removed from `data/uploads/` when the last job using it is deleted; uploads never used in a job remain until you use **Clear library** in Settings or delete them from `data/uploads/`. If you paste a public video URL, the chosen provider fetches that video from its host.
 - A job's key is kept only while it is needed and is cleared from the job row when generation completes or fails permanently. Resumable failed requests keep it so **Resume** can poll or download the existing provider job without resubmitting.
 - Back up `data/` together with `secret.key` if you want to keep saved keys. If `secret.key` is lost, saved provider keys cannot be decrypted and must be entered again. Do not commit or share the `data/` folder.
 - The server sets private permissions on its data directory and database files. Do not expose port `8000` to the public internet; use it only on your trusted LAN.
@@ -115,6 +123,7 @@ The tests use mocked API responses and do not spend any credit. They need the `.
 - [xAI Image-to-Video](https://docs.x.ai/developers/model-capabilities/video/image-to-video)
 - [Google Gemini Omni Flash](https://ai.google.dev/gemini-api/docs/omni)
 - [OpenRouter Video Generation](https://openrouter.ai/docs/api_reference/videos)
+- [OpenRouter reference images and video editing](https://openrouter.ai/docs/guides/overview/multimodal/video-generation)
 
 ## Disclaimer
 

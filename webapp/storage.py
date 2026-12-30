@@ -272,6 +272,18 @@ class Store:
             db.execute("UPDATE jobs SET state='queued', message='Resuming saved request' WHERE id=?",
                        (job_id,))
 
+    @staticmethod
+    def _upload_ids(params: dict) -> set[str]:
+        ids = set()
+        for key in ("image_id", "video_id"):
+            value = params.get(key)
+            if isinstance(value, str) and value:
+                ids.add(value)
+        values = params.get("image_ids")
+        if isinstance(values, list):
+            ids.update(value for value in values if isinstance(value, str) and value)
+        return ids
+
     def delete_job(self, user_id: str, job_id: str):
         with self.db() as db:
             db.execute("BEGIN IMMEDIATE")
@@ -287,15 +299,35 @@ class Store:
         if row["filename"]:
             (self.root / "videos" / row["filename"]).unlink(missing_ok=True)
         (self.root / "videos" / f"{job_id}.mp4.part").unlink(missing_ok=True)
-        # Remove the source upload once no remaining job refers to it.
-        image_id = json.loads(row["params"]).get("image_id")
-        if image_id and not any(json.loads(r["params"]).get("image_id") == image_id
-                                for r in remaining):
-            upload = self.upload(user_id, image_id)
+        # Remove source uploads once no remaining job refers to them.
+        referenced = set()
+        for remaining_row in remaining:
+            referenced |= self._upload_ids(json.loads(remaining_row["params"]))
+        for upload_id in self._upload_ids(json.loads(row["params"])) - referenced:
+            upload = self.upload(user_id, upload_id)
             with self.db() as db:
-                db.execute("DELETE FROM uploads WHERE id=? AND user_id=?", (image_id, user_id))
+                db.execute("DELETE FROM uploads WHERE id=? AND user_id=?", (upload_id, user_id))
             if upload:
                 (self.root / "uploads" / upload["filename"]).unlink(missing_ok=True)
+
+    def clear_library(self, user_id: str, clear_keys: bool = False) -> dict:
+        with self.db() as db:
+            db.execute("BEGIN IMMEDIATE")
+            active = db.execute(
+                "SELECT COUNT(*) FROM jobs WHERE user_id=? AND state IN (?, ?, ?, ?)",
+                (user_id, *ACTIVE)).fetchone()[0]
+            if active:
+                raise ValueError("Wait for active jobs to finish before clearing the library.")
+            db.execute("DELETE FROM jobs WHERE user_id=?", (user_id,))
+            db.execute("DELETE FROM uploads WHERE user_id=?", (user_id,))
+            if clear_keys:
+                db.execute("DELETE FROM credentials WHERE user_id=?", (user_id,))
+        for folder in ("uploads", "videos"):
+            directory = self.root / folder
+            for item in directory.iterdir():
+                if item.is_file():
+                    item.unlink(missing_ok=True)
+        return self.key_status(user_id)
 
     @staticmethod
     def public_job(job: dict) -> dict:

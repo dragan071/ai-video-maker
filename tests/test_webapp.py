@@ -52,6 +52,43 @@ def catalog_payload():
             "supported_resolutions": ["720p"], "supported_aspect_ratios": ["16:9"],
             "generate_audio": True,
         },
+        {
+            "id": "google/gemini-omni-1.2-flash", "name": "Gemini Omni",
+            "required_input_modalities": ["text"],
+            "supported_frame_images": ["first_frame", "last_frame"],
+            "supported_tasks": ["generate", "edit", "extend"],
+            "supported_durations": [3, 5, 8], "supported_resolutions": ["720p"],
+            "supported_aspect_ratios": ["16:9"], "generate_audio": True,
+            "input_modalities": [{"type": "text"}, {"type": "image"}, {"type": "video"}],
+        },
+        {
+            "id": "meta/muse-video-2", "name": "Muse Video",
+            "required_input_modalities": ["text"], "supported_frame_images": [],
+            "supported_tasks": ["generate", "edit", "extend"],
+            "supported_durations": [4, 6], "supported_resolutions": ["720p"],
+            "supported_aspect_ratios": ["16:9"], "generate_audio": True,
+            "input_modalities": [{"type": "text"}, {"type": "image"}, {"type": "video"}],
+            "output_modalities": [{
+                "type": "video",
+                "supported_parameters": {"task": {"type": "enum"}, "duration": {"type": "enum"}},
+            }],
+        },
+        {
+            "id": "x-ai/grok-imagine-video", "name": "Grok Video",
+            "required_input_modalities": ["text"], "supported_frame_images": ["first_frame"],
+            "supported_tasks": ["generate", "edit", "extend"],
+            "supported_durations": [1, 4], "supported_resolutions": ["720p"],
+            "supported_aspect_ratios": ["16:9"], "generate_audio": True,
+            "input_modalities": [
+                {"type": "text"}, {"type": "image"},
+                {"type": "video", "supported_inputs": {"role": {"values": ["reference"]}}},
+            ],
+            "output_modalities": [{
+                "type": "video",
+                "supported_parameters": {"task": {"type": "enum"},
+                                         "generate_audio": {"type": "boolean"}},
+            }],
+        },
     ]}
 
 
@@ -63,11 +100,14 @@ class FakeProviders:
         self.downloads = 0
         self.fail_download = False
         self.fail_terminal = False
+        self.last_submit = None
         self.poll_result = {"ready": True, "url": "https://openrouter.ai/api/v1/videos/x/content",
                             "origin": self.origin, "cost": 0.25}
 
-    def submit(self, params, key, image, job_id):
+    def submit(self, params, key, image, job_id, references=None, video=None):
         self.submits += 1
+        self.last_submit = {"params": params, "image": image,
+                            "references": list(references or []), "video": video}
         return {"id": "job-1", "polling_url": self.origin + "/api/v1/videos/job-1",
                 "origin": self.origin}
 
@@ -211,14 +251,26 @@ class WebStudioTests(unittest.TestCase):
             response = self.client.get("/api/models/openrouter")
         self.assertEqual(response.status_code, 200, response.text)
         models = {model["id"]: model for model in response.json()["models"]}
-        self.assertEqual(set(models), {"x-ai/grok-imagine-video-1.5-lite", "image/only"})
-        self.assertEqual(models["x-ai/grok-imagine-video-1.5-lite"]["modes"], ["text", "image"])
-        self.assertEqual(models["image/only"]["modes"], ["image"])
+        self.assertEqual(set(models), {
+            "x-ai/grok-imagine-video-1.5-lite", "image/only", "google/gemini-omni-1.2-flash",
+            "meta/muse-video-2", "x-ai/grok-imagine-video"})
+        self.assertEqual(models["x-ai/grok-imagine-video-1.5-lite"]["modes"], ["text", "image", "references"])
+        self.assertEqual(models["image/only"]["modes"], ["image", "references"])
+        self.assertEqual(models["google/gemini-omni-1.2-flash"]["modes"],
+                         ["text", "image", "references", "video"])
+        self.assertTrue(models["google/gemini-omni-1.2-flash"]["video_upload"])
+        self.assertTrue(models["google/gemini-omni-1.2-flash"]["audio_always"])
+        self.assertEqual(models["meta/muse-video-2"]["modes"], ["text", "references", "video"])
+        self.assertFalse(models["meta/muse-video-2"]["video_upload"])
+        # Muse reports generate_audio but has no toggle parameter; Grok has one.
+        self.assertFalse(models["meta/muse-video-2"]["audio"])
+        self.assertTrue(models["x-ai/grok-imagine-video"]["audio"])
+        self.assertTrue(models["x-ai/grok-imagine-video"]["automatic_aspect"])
         self.assertTrue(response.json()["stale"] is False)
         # Cached catalog is used without network access.
         with patch("webapp.providers.request_json", side_effect=AssertionError("network used")):
             cached = self.client.get("/api/models/openrouter")
-        self.assertEqual(len(cached.json()["models"]), 2)
+        self.assertEqual(len(cached.json()["models"]), 5)
         # Static provider catalogs.
         grok = self.client.get("/api/models/grok").json()["models"]
         self.assertIn("grok-imagine-video-1.5-lite", {model["id"] for model in grok})
@@ -238,6 +290,8 @@ class WebStudioTests(unittest.TestCase):
                 {"aspect_ratio": "1:1"}, {"mode": "image"}, {"prompt": "   "},
                 {"model": "image/only"}, {"model": "image/only", "mode": "image", "audio": "on"},
                 {"provider": "google", "model": "gemini-omni-1.2-flash", "audio": "off"},
+                {"provider": "openrouter", "model": "meta/muse-video-2",
+                 "mode": "text", "duration": 4, "audio": "on"},
             ):
                 payload = {**base, **changes}
                 with self.subTest(changes=changes):
@@ -387,6 +441,181 @@ class WebStudioTests(unittest.TestCase):
         self.assertFalse(self.client.get(f"/api/jobs/{second['id']}").json()["can_resume"])
         self.assertEqual(self.client.get(f"/api/jobs/{first['id']}").json()["state"], "queued")
 
+    def test_reference_images_and_video_jobs(self):
+        self.add_key()
+        base = {"provider": "openrouter", "model": "meta/muse-video-2",
+                "mode": "references", "prompt": "Use both references", "duration": 4,
+                "resolution": "720p", "aspect_ratio": "16:9", "audio": "auto"}
+        with patch("webapp.providers.request_json", return_value=catalog_payload()):
+            first = self.api("POST", "/api/uploads", content=make_image(),
+                             headers={"Content-Type": "image/png"}).json()
+            second = self.api("POST", "/api/uploads", content=make_image("JPEG"),
+                              headers={"Content-Type": "image/jpeg"}).json()
+            payload = {**base, "image_ids": [first["id"], second["id"]]}
+            response = self.api("POST", "/api/jobs", json=payload)
+            self.assertEqual(response.status_code, 202, response.text)
+            self.store.update_job(response.json()["id"], state="completed")
+            self.assertEqual(self.api("POST", "/api/jobs", json={**payload, "image_ids": []}).status_code, 400)
+            self.assertEqual(self.api("POST", "/api/jobs", json={
+                **payload, "image_ids": ["f" * 32]}).status_code, 400)
+            self.assertEqual(self.api("POST", "/api/jobs", json={
+                **payload, "image_ids": [f"{index:032x}" for index in range(1, 6)]}).status_code, 422)
+            video_upload = self.api("POST", "/api/uploads/videos", content=MP4,
+                                    headers={"Content-Type": "video/mp4"})
+            self.assertEqual(video_upload.status_code, 201, video_upload.text)
+            video = video_upload.json()
+            self.assertEqual(video["kind"], "video")
+            self.assertEqual(video["mime"], "video/mp4")
+            self.assertEqual(self.client.get(video["url"]).content, MP4)
+            self.assertEqual(self.api("POST", "/api/uploads/videos", content=b"not a video",
+                                      headers={"Content-Type": "video/mp4"}).status_code, 400)
+            webm = self.api("POST", "/api/uploads/videos", content=b"\x1a\x45\xdf\xa3" + b"\x00" * 20,
+                            headers={"Content-Type": "video/webm"})
+            self.assertEqual(webm.status_code, 201, webm.text)
+            self.assertEqual(webm.json()["mime"], "video/webm")
+            video_payload = {
+                "provider": "openrouter", "model": "google/gemini-omni-1.2-flash",
+                "mode": "video", "prompt": "Make it winter", "duration": 5,
+                "resolution": "720p", "aspect_ratio": "16:9", "audio": "auto",
+                "task": "edit", "video_id": video["id"],
+            }
+            created = self.api("POST", "/api/jobs", json=video_payload)
+            self.assertEqual(created.status_code, 202, created.text)
+            self.assertEqual(created.json()["params"]["task"], "edit")
+            self.store.update_job(created.json()["id"], state="completed")
+            self.assertEqual(self.api("POST", "/api/jobs", json={
+                **video_payload, "model": "meta/muse-video-2"}).status_code, 400)
+            url_payload = {**video_payload, "model": "meta/muse-video-2", "video_id": None,
+                           "duration": 4, "video_url": "https://example.com/source.mp4"}
+            self.complete_job(self.api("POST", "/api/jobs", json=url_payload))
+            self.assertEqual(self.api("POST", "/api/jobs", json={
+                **video_payload, "video_url": "https://example.com/source.mp4"}).status_code, 400)
+            for bad in ("http://example.com/v.mp4", "https://user:pass@example.com/v.mp4",
+                        "https://127.0.0.1/v.mp4", "https://localhost/v.mp4",
+                        "https://example.com/has space.mp4", "not-a-url",
+                        "https://[broken/v.mp4"):
+                with self.subTest(url=bad):
+                    self.assertEqual(self.api("POST", "/api/jobs", json={
+                        **url_payload, "video_url": bad}).status_code, 400)
+            self.assertEqual(self.api("POST", "/api/jobs", json={
+                **video_payload, "video_id": None}).status_code, 400)
+            for bad_audio in ("off", "on"):
+                self.assertEqual(self.api("POST", "/api/jobs", json={
+                    **video_payload, "audio": bad_audio}).status_code, 400)
+            xai_payload = {**url_payload, "model": "x-ai/grok-imagine-video",
+                           "audio": "on", "task": "edit"}
+            self.assertEqual(self.api("POST", "/api/jobs", json=xai_payload).status_code, 400)
+            self.complete_job(self.api("POST", "/api/jobs", json={**xai_payload, "audio": "auto"}))
+            self.complete_job(self.api("POST", "/api/jobs", json={
+                **xai_payload, "audio": "auto", "task": "extend"}))
+
+    def complete_job(self, response):
+        self.assertEqual(response.status_code, 202, response.text)
+        self.store.update_job(response.json()["id"], state="completed")
+        return response.json()
+
+    def test_worker_passes_reference_and_video_uploads(self):
+        self.add_key()
+        with patch("webapp.providers.request_json", return_value=catalog_payload()):
+            first = self.api("POST", "/api/uploads", content=make_image(),
+                             headers={"Content-Type": "image/png"}).json()
+            second = self.api("POST", "/api/uploads", content=make_image(),
+                              headers={"Content-Type": "image/png"}).json()
+            video = self.api("POST", "/api/uploads/videos", content=MP4,
+                             headers={"Content-Type": "video/mp4"}).json()
+            reference_job = self.api("POST", "/api/jobs", json={
+                "provider": "openrouter", "model": "meta/muse-video-2",
+                "mode": "references", "prompt": "References", "duration": 4,
+                "resolution": "720p", "aspect_ratio": "16:9", "audio": "auto",
+                "image_ids": [first["id"], second["id"]]}).json()
+            video_job = self.api("POST", "/api/jobs", json={
+                "provider": "openrouter", "model": "google/gemini-omni-1.2-flash",
+                "mode": "video", "prompt": "Edit video", "duration": 5,
+                "resolution": "720p", "aspect_ratio": "16:9", "audio": "auto",
+                "task": "edit", "video_id": video["id"]}).json()
+        self.app.state.worker.process(self.store.job(self.user_id, reference_job["id"]))
+        self.assertEqual(len(self.providers.last_submit["references"]), 2)
+        self.assertTrue(all(path.is_file() for path in self.providers.last_submit["references"]))
+        self.assertIsNone(self.providers.last_submit["video"])
+        self.assertEqual(self.store.job(self.user_id, reference_job["id"])["state"], "completed")
+        self.app.state.worker.process(self.store.job(self.user_id, video_job["id"]))
+        self.assertTrue(self.providers.last_submit["video"].is_file())
+        self.assertEqual(self.providers.last_submit["video"].suffix, ".mp4")
+        self.assertEqual(self.store.job(self.user_id, video_job["id"])["state"], "completed")
+
+    def test_deleting_images_and_videos_cleans_shared_uploads(self):
+        self.add_key()
+        with patch("webapp.providers.request_json", return_value=catalog_payload()):
+            first = self.api("POST", "/api/uploads", content=make_image(),
+                             headers={"Content-Type": "image/png"}).json()
+            second = self.api("POST", "/api/uploads", content=make_image(),
+                              headers={"Content-Type": "image/png"}).json()
+            video = self.api("POST", "/api/uploads/videos", content=MP4,
+                             headers={"Content-Type": "video/mp4"}).json()
+            payload = {"provider": "openrouter", "model": "meta/muse-video-2",
+                       "mode": "references", "prompt": "Shared references", "duration": 4,
+                       "resolution": "720p", "aspect_ratio": "16:9", "audio": "auto",
+                       "image_ids": [first["id"], second["id"]]}
+            job_one = self.api("POST", "/api/jobs", json=payload).json()
+            job_two = self.api("POST", "/api/jobs", json={**payload, "prompt": "Second"}).json()
+            video_job = self.api("POST", "/api/jobs", json={
+                "provider": "openrouter", "model": "google/gemini-omni-1.2-flash",
+                "mode": "video", "prompt": "Video", "duration": 5,
+                "resolution": "720p", "aspect_ratio": "16:9", "audio": "auto",
+                "task": "generate", "video_id": video["id"]}).json()
+        for job in (job_one, job_two, video_job):
+            self.store.update_job(job["id"], state="failed", remote={"id": "job-1", "terminal": True})
+        self.assertEqual(self.api("DELETE", f"/api/jobs/{job_one['id']}").status_code, 200)
+        self.assertEqual(self.client.get(first["url"]).status_code, 200)
+        self.assertEqual(self.api("DELETE", f"/api/jobs/{job_two['id']}").status_code, 200)
+        self.assertEqual(self.client.get(first["url"]).status_code, 404)
+        self.assertEqual(self.client.get(second["url"]).status_code, 404)
+        self.assertEqual(self.api("DELETE", f"/api/jobs/{video_job['id']}").status_code, 200)
+        self.assertEqual(self.client.get(video["url"]).status_code, 404)
+        self.assertEqual(list((self.store.root / "uploads").iterdir()), [])
+
+    def test_clear_library_keeps_or_removes_keys(self):
+        self.add_key("openrouter", "sk-or-secret")
+        self.add_key("grok", "grok-secret")
+        with patch("webapp.providers.request_json", return_value=catalog_payload()):
+            image = self.api("POST", "/api/uploads", content=make_image(),
+                             headers={"Content-Type": "image/png"}).json()
+            video = self.api("POST", "/api/uploads/videos", content=MP4,
+                             headers={"Content-Type": "video/mp4"}).json()
+            job = self.api("POST", "/api/jobs", json={
+                "provider": "openrouter", "model": "x-ai/grok-imagine-video-1.5-lite",
+                "mode": "image", "prompt": "Animate", "duration": 8,
+                "resolution": "720p", "aspect_ratio": "16:9", "audio": "auto",
+                "image_id": image["id"]}).json()
+        self.app.state.worker.process(self.store.job(self.user_id, job["id"]))
+        with patch("webapp.providers.request_json", return_value=catalog_payload()):
+            active = self.api("POST", "/api/jobs", json={
+                "provider": "openrouter", "model": "x-ai/grok-imagine-video-1.5-lite",
+                "mode": "text", "prompt": "Active", "duration": 8,
+                "resolution": "720p", "aspect_ratio": "16:9", "audio": "auto"}).json()
+        blocked = self.api("POST", "/api/library/clear", json={"keys": False})
+        self.assertEqual(blocked.status_code, 400)
+        self.assertIn("active jobs", blocked.json()["detail"])
+        self.store.update_job(active["id"], state="completed")
+        cleared = self.api("POST", "/api/library/clear", json={"keys": False})
+        self.assertEqual(cleared.status_code, 200, cleared.text)
+        self.assertTrue(cleared.json()["keys"]["openrouter"])
+        self.assertTrue(cleared.json()["keys"]["grok"])
+        self.assertEqual(self.client.get("/api/jobs").json()["jobs"], [])
+        self.assertEqual(list((self.store.root / "uploads").iterdir()), [])
+        self.assertEqual(list((self.store.root / "videos").iterdir()), [])
+        self.assertEqual(self.client.get(image["url"]).status_code, 404)
+        self.assertEqual(self.client.get(video["url"]).status_code, 404)
+        with patch("webapp.providers.request_json", return_value=catalog_payload()):
+            self.api("POST", "/api/uploads/videos", content=MP4,
+                     headers={"Content-Type": "video/mp4"})
+        cleared_keys = self.api("POST", "/api/library/clear", json={"keys": True})
+        self.assertEqual(cleared_keys.status_code, 200, cleared_keys.text)
+        self.assertEqual(cleared_keys.json()["keys"],
+                         {"openrouter": False, "grok": False, "google": False})
+        self.assertEqual(list((self.store.root / "uploads").iterdir()), [])
+        self.assertEqual(self.store.get_key(self.user_id, "openrouter"), "")
+
     def test_google_and_grok_validation_endpoints(self):
         self.add_key("google", "google-secret")
         self.add_key("grok", "grok-secret")
@@ -417,13 +646,13 @@ class ProvidersTests(unittest.TestCase):
             root = Path(directory)
             with patch("webapp.providers.request_json", return_value=catalog_payload()):
                 catalog = Catalog(root, "https://openrouter.ai")
-                self.assertEqual(len(catalog.get("openrouter")["models"]), 2)
+                self.assertEqual(len(catalog.get("openrouter")["models"]), 5)
             catalog.fetched = 0
             malformed = {"data": [None, {"id": 5}, {"id": "x", "supported_durations": "8"}]}
             with patch("webapp.providers.request_json", return_value=malformed):
                 stale = catalog.get("openrouter", refresh=True)
             self.assertTrue(stale["stale"])
-            self.assertEqual(len(stale["models"]), 2)
+            self.assertEqual(len(stale["models"]), 5)
 
     def test_malformed_provider_responses_raise_provider_error(self):
         providers = Providers()
@@ -460,7 +689,7 @@ class ProvidersTests(unittest.TestCase):
             with patch("webapp.providers.request_json", return_value=catalog_payload()):
                 catalog = Catalog(root, "https://openrouter.ai")
                 fresh = catalog.get("openrouter")
-            self.assertEqual(len(fresh["models"]), 2)
+            self.assertEqual(len(fresh["models"]), 5)
             # Expire the cache and fail the refresh; saved models are returned.
             catalog.fetched = 0
             with patch("webapp.providers.request_json", side_effect=ProviderError("offline")):
@@ -502,6 +731,78 @@ class ProvidersTests(unittest.TestCase):
         self.assertNotIn("aspect_ratio", payload)
         self.assertEqual(payload["frame_images"][0]["frame_type"], "first_frame")
         self.assertTrue(payload["frame_images"][0]["image_url"]["url"].startswith("data:image/png;base64,"))
+
+    def test_openrouter_reference_and_video_payloads(self):
+        providers = Providers("https://openrouter.ai")
+        submitted = {"id": "job-1", "polling_url": "https://openrouter.ai/api/v1/videos/job-1"}
+        base = {"provider": "openrouter", "prompt": "Scene", "duration": 8,
+                "resolution": "720p", "aspect_ratio": "16:9", "audio": "auto"}
+        with tempfile.TemporaryDirectory() as directory:
+            folder = Path(directory)
+            image_one, image_two = folder / "one.png", folder / "two.png"
+            image_one.write_bytes(make_image())
+            image_two.write_bytes(make_image())
+            video_file = folder / "source.mp4"
+            video_file.write_bytes(MP4)
+            with patch("webapp.providers.request_json", return_value=submitted) as request:
+                providers.submit({**base, "model": "meta/muse-video-2", "mode": "references"},
+                                 "key", None, "local-job", references=[image_one, image_two])
+            payload = request.call_args.args[4]
+            self.assertNotIn("frame_images", payload)
+            self.assertNotIn("task", payload)
+            self.assertEqual(len(payload["input_references"]), 2)
+            self.assertEqual(payload["input_references"][0]["type"], "image_url")
+            self.assertTrue(payload["input_references"][0]["image_url"]["url"].startswith(
+                "data:image/png;base64,"))
+            with patch("webapp.providers.request_json", return_value=submitted) as request:
+                providers.submit({**base, "model": "google/gemini-omni-1.2-flash",
+                                  "mode": "video", "task": "edit", "audio": "on"},
+                                 "key", None, "local-job", video=video_file)
+            payload = request.call_args.args[4]
+            self.assertEqual(payload["task"], "edit")
+            self.assertEqual(payload["duration"], 8)
+            self.assertNotIn("generate_audio", payload)
+            self.assertEqual(payload["input_references"][0]["type"], "video_url")
+            self.assertTrue(payload["input_references"][0]["video_url"]["url"].startswith(
+                "data:video/mp4;base64,"))
+            with patch("webapp.providers.request_json", return_value=submitted) as request:
+                providers.submit({**base, "model": "google/gemini-omni-1.2-flash",
+                                  "mode": "video", "task": "generate"},
+                                 "key", None, "local-job", video=video_file)
+            payload = request.call_args.args[4]
+            self.assertEqual(payload["task"], "generate")
+            self.assertNotIn("generate_audio", payload)
+            with patch("webapp.providers.request_json", return_value=submitted) as request:
+                providers.submit({**base, "model": "meta/muse-video-2", "mode": "video",
+                                  "task": "generate", "video_url": "https://example.com/source.mp4"},
+                                 "key", None, "local-job")
+            payload = request.call_args.args[4]
+            self.assertNotIn("task", payload)
+            self.assertEqual(payload["input_references"][0]["video_url"]["url"],
+                             "https://example.com/source.mp4")
+            with patch("webapp.providers.request_json", return_value=submitted) as request:
+                providers.submit({**base, "model": "x-ai/grok-imagine-video", "mode": "video",
+                                  "task": "edit", "audio": "on",
+                                  "video_url": "https://example.com/source.mp4"},
+                                 "key", None, "local-job")
+            payload = request.call_args.args[4]
+            self.assertEqual(payload["task"], "edit")
+            for key in ("duration", "resolution", "aspect_ratio", "generate_audio"):
+                self.assertNotIn(key, payload)
+            with patch("webapp.providers.request_json", return_value=submitted) as request:
+                providers.submit({**base, "model": "x-ai/grok-imagine-video", "mode": "video",
+                                  "task": "extend", "audio": "off",
+                                  "video_url": "https://example.com/source.mp4"},
+                                 "key", None, "local-job")
+            payload = request.call_args.args[4]
+            self.assertEqual(payload["task"], "extend")
+            self.assertEqual(payload["duration"], 8)
+            for key in ("resolution", "aspect_ratio", "generate_audio"):
+                self.assertNotIn(key, payload)
+            with self.assertRaises(ProviderError):
+                providers.submit({**base, "model": "meta/muse-video-2", "mode": "video",
+                                  "video_url": "http://example.com/source.mp4"},
+                                 "key", None, "local-job")
 
     def test_openrouter_rejects_unexpected_hosts(self):
         providers = Providers("https://openrouter.ai")

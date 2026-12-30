@@ -61,13 +61,28 @@ class Worker:
             params = job["params"]
             if not remote:
                 image = None
-                if params.get("image_id"):
+                references = []
+                video = None
+                mode = params.get("mode", "text")
+                if mode == "image" and params.get("image_id"):
                     upload = self.store.upload(job["user_id"], params["image_id"])
                     if not upload:
                         raise ProviderError("The source image is no longer available.")
                     image = self.store.root / "uploads" / upload["filename"]
+                elif mode == "references":
+                    for upload_id in params.get("image_ids") or []:
+                        upload = self.store.upload(job["user_id"], upload_id)
+                        if not upload:
+                            raise ProviderError("A reference image is no longer available.")
+                        references.append(self.store.root / "uploads" / upload["filename"])
+                elif mode == "video" and params.get("video_id"):
+                    upload = self.store.upload(job["user_id"], params["video_id"])
+                    if not upload or not upload["mime"].startswith("video/"):
+                        raise ProviderError("The reference video is no longer available.")
+                    video = self.store.root / "uploads" / upload["filename"]
                 self.store.update_job(job_id, message="Submitting to provider")
-                remote = self.providers.submit(params, key, image, job_id)
+                remote = self.providers.submit(params, key, image, job_id,
+                                               references=references, video=video)
                 self.store.update_job(job_id, remote=remote)
             self.store.update_job(job_id, state="running", message="Generating your video")
             deadline = time.monotonic() + 30 * 60

@@ -22,6 +22,7 @@ GOOGLE_ORIGIN = "https://generativelanguage.googleapis.com"
 OPENROUTER_ORIGINS = (
     "https://openrouter.ai", "https://eu.openrouter.ai", "https://us.openrouter.ai"
 )
+CATALOG_VERSION = 4
 
 
 class ProviderError(Exception):
@@ -77,9 +78,12 @@ class Catalog:
         self.fetched = 0.0
         try:
             saved = json.loads(self.path.read_text())
-            if saved.get("origin") == origin:
+            if (saved.get("origin") == origin
+                    and saved.get("version") == CATALOG_VERSION
+                    and isinstance(saved.get("models"), list)
+                    and isinstance(saved.get("fetched"), (int, float))):
                 self.cached = saved["models"]
-                self.fetched = saved["fetched"]
+                self.fetched = float(saved["fetched"])
         except (OSError, ValueError, KeyError, TypeError):
             pass
 
@@ -92,6 +96,7 @@ class Catalog:
                 "durations": list(range(1 if provider == "grok" else 3, 16)),
                 "resolutions": list(value["resolutions"]),
                 "aspects": list(ratios), "modes": ["text", "image"],
+                "tasks": ["generate"], "video_upload": False, "audio_always": False,
                 "audio": provider == "grok", "automatic_aspect": provider == "grok",
             } for key, value in source.items()], "stale": False}
         with self.lock:
@@ -112,7 +117,36 @@ class Catalog:
                     raw_required = item.get("required_input_modalities") or []
                     required = ({x for x in raw_required if isinstance(x, str)}
                                 if isinstance(raw_required, list) else set())
-                    tasks = item.get("supported_tasks")
+                    # Audio or unknown required inputs are not supported by this studio.
+                    if required - {"text", "image", "video"}:
+                        continue
+                    raw_frames = item.get("supported_frame_images") or []
+                    frames = ([f for f in raw_frames if isinstance(f, str)]
+                              if isinstance(raw_frames, list) else [])
+                    input_types = set()
+                    raw_inputs = item.get("input_modalities")
+                    if isinstance(raw_inputs, list):
+                        for descriptor in raw_inputs:
+                            if (isinstance(descriptor, dict)
+                                    and isinstance(descriptor.get("type"), str)):
+                                input_types.add(descriptor["type"])
+                    if not input_types:
+                        input_types |= required
+                        if frames:
+                            input_types.add("image")
+                    has_image = "image" in input_types or "first_frame" in frames
+                    has_video = "video" in input_types
+                    raw_tasks = item.get("supported_tasks")
+                    if raw_tasks is None:
+                        tasks = ["generate"]
+                    elif isinstance(raw_tasks, list):
+                        tasks = list(dict.fromkeys(
+                            task for task in raw_tasks
+                            if task in ("generate", "edit", "extend")))
+                    else:
+                        tasks = []
+                    if not tasks:
+                        continue
                     raw_durations = item.get("supported_durations")
                     durations = (sorted({d for d in raw_durations
                                          if isinstance(d, int) and not isinstance(d, bool) and d > 0})
@@ -123,27 +157,43 @@ class Catalog:
                     raw_aspects = item.get("supported_aspect_ratios")
                     aspects = ([a for a in raw_aspects if isinstance(a, str)]
                                if isinstance(raw_aspects, list) else [])
-                    if (required - {"text", "image"}
-                            or (isinstance(tasks, list) and "generate" not in tasks)
-                            or (tasks is not None and not isinstance(tasks, list))
-                            or not durations or not resolutions or not aspects):
+                    if not durations or not resolutions or not aspects:
                         continue
-                    raw_frames = item.get("supported_frame_images") or []
-                    frames = ([f for f in raw_frames if isinstance(f, str)]
-                              if isinstance(raw_frames, list) else [])
-                    modes = [] if "image" in required else ["text"]
-                    if "first_frame" in frames:
+                    # Only models exposing generate_audio accept the audio toggle. Some
+                    # always-audio models report generate_audio but omit the parameter.
+                    raw_outputs = item.get("output_modalities")
+                    if isinstance(raw_outputs, list):
+                        output_parameters = set()
+                        for descriptor in raw_outputs:
+                            if (isinstance(descriptor, dict)
+                                    and descriptor.get("type") == "video"
+                                    and isinstance(descriptor.get("supported_parameters"), dict)):
+                                output_parameters.update(descriptor["supported_parameters"])
+                        has_audio_toggle = "generate_audio" in output_parameters
+                    else:
+                        has_audio_toggle = bool(item.get("generate_audio"))
+                    modes = []
+                    if "generate" in tasks and not (required & {"image", "video"}):
+                        modes.append("text")
+                    if "first_frame" in frames and "video" not in required and "generate" in tasks:
                         modes.append("image")
+                    if has_image and "generate" in tasks and "video" not in required:
+                        modes.append("references")
+                    if has_video and "image" not in required:
+                        modes.append("video")
                     if not modes:
                         continue
                     name = item.get("name")
                     if not isinstance(name, str) or not name:
                         name = model_id
+                    audio_always = model_id.startswith("google/gemini-omni-")
                     models.append({
                         "id": model_id, "name": name,
                         "durations": durations, "resolutions": resolutions,
-                        "aspects": aspects, "modes": modes,
-                        "audio": bool(item.get("generate_audio")),
+                        "aspects": aspects, "modes": modes, "tasks": tasks,
+                        "video_upload": bool(has_video and audio_always),
+                        "audio_always": audio_always,
+                        "audio": bool(has_audio_toggle and not audio_always),
                         "automatic_aspect": model_id.startswith("x-ai/grok"),
                     })
                 if not models:
@@ -152,7 +202,8 @@ class Catalog:
                 self.fetched = time.time()
                 temporary = self.path.with_suffix(".tmp")
                 temporary.write_text(json.dumps({
-                    "origin": self.origin, "fetched": self.fetched, "models": self.cached
+                    "version": CATALOG_VERSION, "origin": self.origin,
+                    "fetched": self.fetched, "models": self.cached
                 }))
                 temporary.replace(self.path)
                 return {"models": self.cached, "stale": False}
@@ -176,6 +227,15 @@ class Catalog:
             raise ValueError("This Google model generates audio automatically.")
         if not model["audio"] and params["audio"] != "auto":
             raise ValueError("This model does not expose an audio toggle. Select Automatic.")
+        if params["mode"] == "video":
+            task = params.get("task", "generate")
+            if task not in (model.get("tasks") or ["generate"]):
+                raise ValueError("The selected video task is not supported by this model.")
+            if (params["provider"] == "openrouter" and model["id"].startswith("x-ai/")
+                    and task in ("edit", "extend") and params["audio"] != "auto"):
+                raise ValueError("This model manages audio automatically for edit and extend tasks.")
+            if params.get("video_id") and not model.get("video_upload"):
+                raise ValueError("This model needs a public HTTPS video URL. Local video upload is available with OpenRouter Gemini Omni models.")
         return model
 
 
@@ -200,8 +260,10 @@ class Providers:
             raise ValueError("OPENROUTER_API_ORIGIN must be an official OpenRouter origin.")
         self.origin = origin
 
-    def submit(self, params: dict, key: str, image: Path | None, job_id: str) -> dict:
+    def submit(self, params: dict, key: str, image: Path | None, job_id: str,
+               references: list[Path] | None = None, video: Path | None = None) -> dict:
         provider = params["provider"]
+        mode = params.get("mode", "text")
         if provider == "grok":
             client = GrokVideoClient(key)
             request_id = client.create_video(
@@ -237,18 +299,68 @@ class Providers:
                 interaction_id = None
             return {"id": interaction_id, "file_id": match.group(1)}
         payload = {k: params[k] for k in ("model", "prompt", "duration", "resolution", "aspect_ratio")}
-        if params["audio"] != "auto":
+        model_id = params["model"]
+        xai_model = model_id.startswith("x-ai/")
+        gemini_model = model_id.startswith("google/gemini-omni-")
+        task = (params.get("task", "generate") or "generate") if mode == "video" else "generate"
+        if (params["audio"] != "auto" and not gemini_model
+                and not (mode == "video" and xai_model and task in ("edit", "extend"))):
             payload["generate_audio"] = params["audio"] == "on"
-        if image:
+        if mode == "image" and image:
             encoded, mime = encode_image(image)
             payload["frame_images"] = [{
                 "type": "image_url", "frame_type": "first_frame",
                 "image_url": {"url": f"data:{mime};base64,{encoded}"},
             }]
-            if params["model"].startswith("x-ai/grok"):
+            if xai_model:
                 payload.pop("aspect_ratio")
+        elif mode == "references":
+            if not references:
+                raise ProviderError("No reference images were provided.")
+            payload["input_references"] = []
+            for reference in references:
+                encoded, mime = encode_image(reference)
+                payload["input_references"].append({
+                    "type": "image_url",
+                    "image_url": {"url": f"data:{mime};base64,{encoded}"},
+                })
+            if xai_model:
+                payload.pop("aspect_ratio")
+        elif mode == "video":
+            source_url = params.get("video_url")
+            if video:
+                raw = Path(video).read_bytes()
+                if len(raw) > 50 * 1024 * 1024:
+                    raise ProviderError("The reference video is larger than the 50 MB limit.")
+                mime = "video/webm" if Path(video).suffix.lower() == ".webm" else "video/mp4"
+                encoded = base64.b64encode(raw).decode("ascii")
+                source_url = f"data:{mime};base64,{encoded}"
+            elif isinstance(source_url, str):
+                try:
+                    parsed = urlsplit(source_url)
+                    valid_url = (parsed.scheme == "https" and bool(parsed.hostname)
+                                 and not parsed.username and not parsed.password)
+                except ValueError:
+                    valid_url = False
+                if not valid_url:
+                    raise ProviderError("Enter a public HTTPS video URL.")
+            else:
+                raise ProviderError("No reference video was provided.")
+            payload["input_references"] = [{
+                "type": "video_url",
+                "video_url": {"url": source_url},
+            }]
+            # Gemini Omni defaults a lone video reference to editing, so state the task.
+            if task != "generate" or gemini_model:
+                payload["task"] = task
+            if xai_model and task in ("edit", "extend"):
+                payload.pop("resolution", None)
+                payload.pop("aspect_ratio", None)
+                if task == "edit":
+                    payload.pop("duration", None)
         result = request_json("POST", self.origin + "/api/v1/videos", key, provider,
-                              payload, headers={"Idempotency-Key": job_id})
+                              payload, timeout=300 if mode in ("references", "video") else 60,
+                              headers={"Idempotency-Key": job_id})
         job = result.get("id")
         polling_url = result.get("polling_url")
         if (not isinstance(job, str) or not job or not same_origin(polling_url, self.origin)):
