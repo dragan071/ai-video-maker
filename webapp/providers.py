@@ -1,0 +1,357 @@
+"""Provider adapters and capability discovery for the LAN application."""
+
+from __future__ import annotations
+
+import base64
+import json
+import re
+import threading
+import time
+from pathlib import Path
+from urllib.parse import quote, urljoin, urlsplit
+
+import httpx
+
+from google_api import GOOGLE_ASPECT_RATIOS, GOOGLE_VIDEO_MODELS
+from grok_api import ASPECT_RATIOS, VIDEO_MODELS, GrokVideoClient
+from image_input import encode_image
+
+
+GROK_ORIGIN = "https://api.grok.com"
+GOOGLE_ORIGIN = "https://generativelanguage.googleapis.com"
+OPENROUTER_ORIGINS = (
+    "https://openrouter.ai", "https://eu.openrouter.ai", "https://us.openrouter.ai"
+)
+
+
+class ProviderError(Exception):
+    def __init__(self, message: str, terminal: bool = False):
+        super().__init__(message)
+        self.terminal = terminal
+
+
+def same_origin(url: str, origin: str) -> bool:
+    if not isinstance(url, str):
+        return False
+    parsed = urlsplit(url)
+    return (parsed.scheme == "https" and not parsed.username and not parsed.password
+            and parsed.netloc == urlsplit(origin).netloc)
+
+
+def request_json(method: str, url: str, key: str = "", provider: str = "",
+                 payload: dict | None = None, timeout: int = 60, headers: dict | None = None):
+    auth = {"x-goog-api-key": key} if provider == "google" else {"Authorization": f"Bearer {key}"}
+    if not key:
+        auth = {}
+    try:
+        with httpx.Client(timeout=timeout, follow_redirects=False) as client:
+            response = client.request(method, url, json=payload,
+                                      headers={**auth, **(headers or {})})
+            if response.is_error or response.is_redirect:
+                # Keep URLs, signed links and keys out of browser errors/logs.
+                detail = ""
+                try:
+                    error = response.json().get("error", "")
+                    detail = error.get("message", "") if isinstance(error, dict) else str(error)
+                except (ValueError, AttributeError):
+                    pass
+                detail = str(detail).replace(key, "[redacted]") if key else str(detail)
+                detail = re.sub(r"https?://\S+", "[provider URL]", detail)[:400]
+                raise ProviderError(f"{provider or 'Provider'} API error (HTTP {response.status_code}). {detail}")
+            result = response.json()
+            if not isinstance(result, dict):
+                raise ValueError
+            return result
+    except httpx.HTTPError:
+        raise ProviderError("The provider connection failed. Check the job before submitting again.") from None
+    except (ValueError, TypeError):
+        raise ProviderError("The provider returned an unreadable response.") from None
+
+
+class Catalog:
+    def __init__(self, root: Path, origin: str):
+        self.path = root / "model-catalog.json"
+        self.origin = origin
+        self.lock = threading.Lock()
+        self.cached: list = []
+        self.fetched = 0.0
+        try:
+            saved = json.loads(self.path.read_text())
+            if saved.get("origin") == origin:
+                self.cached = saved["models"]
+                self.fetched = saved["fetched"]
+        except (OSError, ValueError, KeyError, TypeError):
+            pass
+
+    def get(self, provider: str, refresh: bool = False) -> dict:
+        if provider != "openrouter":
+            source = VIDEO_MODELS if provider == "grok" else GOOGLE_VIDEO_MODELS
+            ratios = ASPECT_RATIOS if provider == "grok" else GOOGLE_ASPECT_RATIOS
+            return {"models": [{
+                "id": key, "name": value["label"],
+                "durations": list(range(1 if provider == "grok" else 3, 16)),
+                "resolutions": list(value["resolutions"]),
+                "aspects": list(ratios), "modes": ["text", "image"],
+                "audio": provider == "grok", "automatic_aspect": provider == "grok",
+            } for key, value in source.items()], "stale": False}
+        with self.lock:
+            if not refresh and self.cached and time.time() - self.fetched < 3600:
+                return {"models": self.cached, "stale": False}
+            try:
+                result = request_json("GET", self.origin + "/api/v1/videos/models")
+                raw_models = result.get("data")
+                if not isinstance(raw_models, list):
+                    raise ProviderError("OpenRouter returned an unreadable model catalog.")
+                models = []
+                for item in raw_models:
+                    if not isinstance(item, dict):
+                        continue
+                    model_id = item.get("id")
+                    if not isinstance(model_id, str) or not model_id:
+                        continue
+                    raw_required = item.get("required_input_modalities") or []
+                    required = ({x for x in raw_required if isinstance(x, str)}
+                                if isinstance(raw_required, list) else set())
+                    tasks = item.get("supported_tasks")
+                    raw_durations = item.get("supported_durations")
+                    durations = (sorted({d for d in raw_durations
+                                         if isinstance(d, int) and not isinstance(d, bool) and d > 0})
+                                 if isinstance(raw_durations, list) else [])
+                    raw_resolutions = item.get("supported_resolutions")
+                    resolutions = ([r for r in raw_resolutions if isinstance(r, str)]
+                                   if isinstance(raw_resolutions, list) else [])
+                    raw_aspects = item.get("supported_aspect_ratios")
+                    aspects = ([a for a in raw_aspects if isinstance(a, str)]
+                               if isinstance(raw_aspects, list) else [])
+                    if (required - {"text", "image"}
+                            or (isinstance(tasks, list) and "generate" not in tasks)
+                            or (tasks is not None and not isinstance(tasks, list))
+                            or not durations or not resolutions or not aspects):
+                        continue
+                    raw_frames = item.get("supported_frame_images") or []
+                    frames = ([f for f in raw_frames if isinstance(f, str)]
+                              if isinstance(raw_frames, list) else [])
+                    modes = [] if "image" in required else ["text"]
+                    if "first_frame" in frames:
+                        modes.append("image")
+                    if not modes:
+                        continue
+                    name = item.get("name")
+                    if not isinstance(name, str) or not name:
+                        name = model_id
+                    models.append({
+                        "id": model_id, "name": name,
+                        "durations": durations, "resolutions": resolutions,
+                        "aspects": aspects, "modes": modes,
+                        "audio": bool(item.get("generate_audio")),
+                        "automatic_aspect": model_id.startswith("x-ai/grok"),
+                    })
+                if not models:
+                    raise ProviderError("No compatible video models were returned.")
+                self.cached = sorted(models, key=lambda m: m["name"])
+                self.fetched = time.time()
+                temporary = self.path.with_suffix(".tmp")
+                temporary.write_text(json.dumps({
+                    "origin": self.origin, "fetched": self.fetched, "models": self.cached
+                }))
+                temporary.replace(self.path)
+                return {"models": self.cached, "stale": False}
+            except (ProviderError, OSError, TypeError, ValueError, AttributeError):
+                if self.cached:
+                    return {"models": self.cached, "stale": True}
+                raise ProviderError("Could not load OpenRouter models. Check the server's internet connection.") from None
+
+    def validate(self, params: dict):
+        models = self.get(params["provider"])["models"]
+        model = next((m for m in models if m["id"] == params["model"]), None)
+        if model is None:
+            raise ValueError("Choose a supported video model.")
+        for key, allowed in (
+            ("mode", "modes"), ("duration", "durations"),
+            ("resolution", "resolutions"), ("aspect_ratio", "aspects")
+        ):
+            if params[key] not in model[allowed]:
+                raise ValueError(f"The selected {key.replace('_', ' ')} is not supported by this model.")
+        if params["provider"] == "google" and params["audio"] == "off":
+            raise ValueError("This Google model generates audio automatically.")
+        if not model["audio"] and params["audio"] != "auto":
+            raise ValueError("This model does not expose an audio toggle. Select Automatic.")
+        return model
+
+
+def video_part(data: dict) -> dict:
+    steps = data.get("steps")
+    if isinstance(steps, list):
+        for step in steps:
+            if not isinstance(step, dict) or step.get("type") != "model_output":
+                continue
+            content = step.get("content")
+            if not isinstance(content, list):
+                continue
+            for part in content:
+                if isinstance(part, dict) and part.get("type") == "video":
+                    return part
+    raise ProviderError("Google returned no video. Check the response in Google AI Studio.")
+
+
+class Providers:
+    def __init__(self, origin: str = OPENROUTER_ORIGINS[0]):
+        if origin not in OPENROUTER_ORIGINS:
+            raise ValueError("OPENROUTER_API_ORIGIN must be an official OpenRouter origin.")
+        self.origin = origin
+
+    def submit(self, params: dict, key: str, image: Path | None, job_id: str) -> dict:
+        provider = params["provider"]
+        if provider == "grok":
+            client = GrokVideoClient(key)
+            request_id = client.create_video(
+                prompt=params["prompt"], model=params["model"], duration=params["duration"],
+                aspect_ratio=params["aspect_ratio"], resolution=params["resolution"],
+                generate_audio=params["audio"] != "off", image_path=image,
+            )
+            return {"id": request_id}
+        if provider == "google":
+            inputs: str | list = params["prompt"]
+            if image:
+                data, mime = encode_image(image)
+                inputs = [{"type": "image", "data": data, "mime_type": mime},
+                          {"type": "text", "text": params["prompt"]}]
+            result = request_json("POST", GOOGLE_ORIGIN + "/v1beta/interactions", key, provider, {
+                "model": params["model"], "input": inputs,
+                "response_format": {"type": "video", "duration": f'{params["duration"]}s',
+                                    "resolution": params["resolution"],
+                                    "aspect_ratio": params["aspect_ratio"], "delivery": "uri"},
+                "store": True,
+            }, timeout=1200)
+            if result.get("status") not in (None, "completed"):
+                raise ProviderError("Google did not complete the generation. Check Google AI Studio.")
+            part = video_part(result)
+            uri = part.get("uri", "")
+            if not same_origin(uri, GOOGLE_ORIGIN):
+                raise ProviderError("Google returned an unexpected video URI.")
+            match = re.search(r"/files/([A-Za-z0-9_-]+)(?::download)?$", urlsplit(uri).path)
+            if not match:
+                raise ProviderError("Google returned an unsupported file URI.")
+            interaction_id = result.get("id")
+            if not isinstance(interaction_id, str):
+                interaction_id = None
+            return {"id": interaction_id, "file_id": match.group(1)}
+        payload = {k: params[k] for k in ("model", "prompt", "duration", "resolution", "aspect_ratio")}
+        if params["audio"] != "auto":
+            payload["generate_audio"] = params["audio"] == "on"
+        if image:
+            encoded, mime = encode_image(image)
+            payload["frame_images"] = [{
+                "type": "image_url", "frame_type": "first_frame",
+                "image_url": {"url": f"data:{mime};base64,{encoded}"},
+            }]
+            if params["model"].startswith("x-ai/grok"):
+                payload.pop("aspect_ratio")
+        result = request_json("POST", self.origin + "/api/v1/videos", key, provider,
+                              payload, headers={"Idempotency-Key": job_id})
+        job = result.get("id")
+        polling_url = result.get("polling_url")
+        if (not isinstance(job, str) or not job or not same_origin(polling_url, self.origin)):
+            raise ProviderError("OpenRouter returned an unexpected polling URL. Check the request in OpenRouter.")
+        return {"id": job, "polling_url": polling_url, "origin": self.origin}
+
+    def poll(self, provider: str, remote: dict, key: str) -> dict:
+        if provider == "grok":
+            data = request_json("GET", GROK_ORIGIN + "/v1/videos/" + quote(remote["id"], safe=""),
+                                key, provider)
+            if data.get("status") == "done":
+                video = data.get("video")
+                url = video.get("url") if isinstance(video, dict) else None
+                if not isinstance(url, str) or not url.strip():
+                    raise ProviderError("Grok returned no download URL.")
+                return {"ready": True, "url": url}
+            status = data.get("status")
+        elif provider == "google":
+            file_id = quote(remote["file_id"], safe="")
+            data = request_json("GET", GOOGLE_ORIGIN + "/v1beta/files/" + file_id, key, provider)
+            state = data.get("state")
+            status = state.lower() if isinstance(state, str) else ""
+            if status == "active":
+                return {"ready": True, "url": GOOGLE_ORIGIN +
+                        "/download/v1beta/files/" + file_id + ":download?alt=media"}
+        else:
+            origin = remote["origin"]
+            url = remote["polling_url"]
+            if origin not in OPENROUTER_ORIGINS or not same_origin(url, origin):
+                raise ProviderError("Unexpected OpenRouter polling host.")
+            data = request_json("GET", url, key, provider)
+            status = data.get("status")
+            if status == "completed":
+                urls = data.get("unsigned_urls")
+                if (not isinstance(urls, list) or not urls or not isinstance(urls[0], str)
+                        or not same_origin(urls[0], origin)):
+                    raise ProviderError("OpenRouter returned no authenticated download URL.")
+                usage = data.get("usage")
+                return {"ready": True, "url": urls[0], "origin": origin,
+                        "cost": usage.get("cost") if isinstance(usage, dict) else None}
+        if status in ("failed", "expired", "cancelled"):
+            raise ProviderError(f"The provider marked this job as {status}. Check your provider dashboard.", terminal=True)
+        progress = data.get("progress")
+        if not isinstance(progress, (int, float)) or not 0 <= progress <= 100:
+            progress = None
+        return {"ready": False, "progress": progress}
+
+    def download(self, provider: str, result: dict, key: str, target: Path, stop: threading.Event):
+        url = result["url"]
+        headers = {}
+        if provider == "openrouter":
+            if not same_origin(url, result["origin"]):
+                raise ProviderError("Unexpected OpenRouter download host.")
+            headers = {"Authorization": f"Bearer {key}"}
+        elif provider == "google":
+            if not same_origin(url, GOOGLE_ORIGIN):
+                raise ProviderError("Unexpected Google download host.")
+            headers = {"x-goog-api-key": key}
+        partial = target.with_suffix(".mp4.part")
+        try:
+            with httpx.Client(timeout=120, follow_redirects=False) as client:
+                for _ in range(6):
+                    parsed = urlsplit(url)
+                    host = parsed.hostname or ""
+                    trusted = (
+                        host in ("openrouter.ai", "eu.openrouter.ai", "us.openrouter.ai")
+                        if provider == "openrouter" else
+                        any(host == base or host.endswith("." + base)
+                            for base in (("googleapis.com", "googleusercontent.com")
+                                         if provider == "google" else
+                                         ("x.ai", "grok.com", "xaiusercontent.com")))
+                    )
+                    if parsed.scheme != "https" or parsed.username or parsed.password or not trusted:
+                        raise ProviderError("The provider returned an unexpected download host.")
+                    with client.stream("GET", url, headers=headers) as response:
+                        if response.is_redirect:
+                            if provider == "openrouter":
+                                raise ProviderError("Unexpected redirect from the OpenRouter content endpoint.")
+                            next_url = urljoin(url, response.headers.get("location", ""))
+                            if urlsplit(next_url).netloc != parsed.netloc:
+                                headers = {}
+                            url = next_url
+                            continue
+                        if response.is_error:
+                            raise ProviderError(f"Download failed (HTTP {response.status_code}). Use Resume to try again.")
+                        size = 0
+                        prefix = b""
+                        with partial.open("wb") as output:
+                            for chunk in response.iter_bytes(1024 * 1024):
+                                if stop.is_set():
+                                    raise InterruptedError
+                                size += len(chunk)
+                                if size > 1024 * 1024 * 1024:
+                                    raise ProviderError("Video exceeds the 1 GB download limit.")
+                                if len(prefix) < 64:
+                                    prefix += chunk[:64 - len(prefix)]
+                                output.write(chunk)
+                        if not size or b"ftyp" not in prefix:
+                            raise ProviderError("The download was not a valid MP4 container.")
+                        partial.replace(target)
+                        return
+                raise ProviderError("Too many redirects while downloading the video.")
+        except httpx.HTTPError:
+            raise ProviderError("Download connection lost. Use Resume to download the existing video.") from None
+        finally:
+            partial.unlink(missing_ok=True)

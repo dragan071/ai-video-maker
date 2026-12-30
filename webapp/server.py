@@ -1,0 +1,270 @@
+"""FastAPI endpoints for the local-network video studio."""
+
+from __future__ import annotations
+
+import io
+import os
+import secrets
+import socket
+import uuid
+import warnings
+from contextlib import asynccontextmanager
+from pathlib import Path
+from typing import Literal
+from urllib.parse import urlsplit
+
+from fastapi import Depends, FastAPI, HTTPException, Request
+from fastapi.responses import FileResponse, JSONResponse
+from fastapi.staticfiles import StaticFiles
+from PIL import Image, ImageOps, UnidentifiedImageError
+from pydantic import BaseModel, ConfigDict, Field
+from starlette.concurrency import run_in_threadpool
+from starlette.middleware.trustedhost import TrustedHostMiddleware
+
+from webapp.jobs import Worker
+from webapp.providers import Catalog, ProviderError, Providers
+from webapp.storage import Store
+
+
+STATIC = Path(__file__).parent / "static"
+MAX_UPLOAD = 20 * 1024 * 1024
+Image.MAX_IMAGE_PIXELS = 25_000_000
+Provider = Literal["openrouter", "grok", "google"]
+
+
+def local_addresses() -> list[str]:
+    addresses = {"localhost", "127.0.0.1", socket.gethostname()}
+    try:
+        addresses.update(socket.gethostbyname_ex(socket.gethostname())[2])
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+            sock.connect(("192.0.2.1", 9))
+            addresses.add(sock.getsockname()[0])
+    except OSError:
+        pass
+    return sorted(addresses)
+
+
+class Body(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+
+class KeyChange(Body):
+    key: str = Field(max_length=4096)
+
+
+class Generation(Body):
+    provider: Provider
+    model: str = Field(min_length=1, max_length=150)
+    mode: Literal["text", "image"]
+    prompt: str = Field(min_length=1, max_length=10000)
+    duration: int = Field(ge=1, le=300, strict=True)
+    resolution: str = Field(min_length=1, max_length=20)
+    aspect_ratio: str = Field(min_length=1, max_length=20)
+    audio: Literal["auto", "on", "off"] = "auto"
+    image_id: str | None = Field(default=None, pattern=r"^[a-f0-9]{32}$")
+
+
+def save_image(store: Store, user_id: str, content: bytes):
+    try:
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", Image.DecompressionBombWarning)
+            with Image.open(io.BytesIO(content)) as source:
+                if source.format not in ("PNG", "JPEG", "WEBP"):
+                    raise ValueError("Choose a PNG, JPEG or WebP image.")
+                if source.width * source.height > Image.MAX_IMAGE_PIXELS:
+                    raise ValueError("Choose an image smaller than 25 megapixels.")
+                source.load()
+                image = ImageOps.exif_transpose(source)
+                image_id = uuid.uuid4().hex
+                filename = image_id + ".png"
+                destination = store.root / "uploads" / filename
+                # Re-encoding strips EXIF/GPS and guarantees a decodable image.
+                image.convert("RGBA" if "A" in image.getbands() else "RGB").save(destination, "PNG")
+                if destination.stat().st_size > MAX_UPLOAD:
+                    destination.unlink()
+                    raise ValueError("The decoded image is too large. Resize it and try again.")
+        store.add_upload(user_id, image_id, filename, "image/png")
+        return {"id": image_id, "url": f"/api/uploads/{image_id}",
+                "width": image.width, "height": image.height}
+    except (UnidentifiedImageError, OSError, Image.DecompressionBombError, Image.DecompressionBombWarning):
+        raise ValueError("The image is unreadable or too large. Choose a smaller PNG, JPEG or WebP.") from None
+
+
+def create_app(data_dir: Path | None = None, *, start_worker: bool = True,
+               providers=None, allowed_hosts: list[str] | None = None) -> FastAPI:
+    root = data_dir or Path(os.environ.get(
+        "VIDEO_MAKER_DATA_DIR", Path(__file__).resolve().parent.parent / "data"))
+    store = Store(root)
+    # This LAN edition intentionally has one shared workspace and no login.
+    with store.db() as db:
+        account = db.execute("SELECT id FROM users WHERE username='local'").fetchone()
+    local_id = account["id"] if account else store.create_user("local", secrets.token_urlsafe(32))
+    csrf = secrets.token_urlsafe(32)
+    workspace = {"id": local_id, "username": "Local workspace", "csrf": csrf}
+    providers = providers or Providers(os.environ.get("OPENROUTER_API_ORIGIN", "https://openrouter.ai"))
+    catalog = Catalog(store.root, providers.origin)
+    worker = Worker(store, providers)
+
+    @asynccontextmanager
+    async def lifespan(_app):
+        if start_worker:
+            worker.start()
+        yield
+        if start_worker:
+            worker.close()
+
+    app = FastAPI(title="AI Video Maker", lifespan=lifespan, docs_url=None, redoc_url=None,
+                  openapi_url=None)
+    app.state.store = store
+    app.state.worker = worker
+    app.state.catalog = catalog
+    app.add_middleware(TrustedHostMiddleware, allowed_hosts=allowed_hosts or
+                       local_addresses() + os.environ.get("VIDEO_MAKER_HOSTS", "").split(","))
+
+    def secure_headers(response, path: str):
+        response.headers["X-Content-Type-Options"] = "nosniff"
+        response.headers["Referrer-Policy"] = "same-origin"
+        response.headers["Content-Security-Policy"] = (
+            "default-src 'self'; script-src 'self'; style-src 'self'; "
+            "img-src 'self' blob:; media-src 'self' blob:; connect-src 'self'; "
+            "object-src 'none'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'"
+        )
+        if path.startswith("/api/"):
+            response.headers["Cache-Control"] = "no-store"
+        return response
+
+    def reject(detail: str, status: int, path: str):
+        return secure_headers(JSONResponse({"detail": detail}, status_code=status), path)
+
+    @app.middleware("http")
+    async def browser_boundary(request: Request, call_next):
+        path = request.url.path
+        if request.method in ("POST", "PUT", "PATCH", "DELETE"):
+            origin = request.headers.get("origin")
+            if ((origin and urlsplit(origin).netloc != request.headers.get("host"))
+                    or request.headers.get("x-studio-request") != "1"):
+                return reject("Use the studio page to perform this action.", 403, path)
+            if not secrets.compare_digest(request.headers.get("x-csrf-token", ""), csrf):
+                return reject("Server restarted. Reload the page.", 403, path)
+            length = request.headers.get("content-length")
+            limit = MAX_UPLOAD if path == "/api/uploads" else 64 * 1024
+            if length and (not length.isdigit() or int(length) > limit):
+                return reject("The upload or request is too large.", 413, path)
+            # JSON requests are bounded even when sent with chunked transfer.
+            if path != "/api/uploads":
+                chunks = bytearray()
+                async for chunk in request.stream():
+                    chunks.extend(chunk)
+                    if len(chunks) > limit:
+                        return reject("Request is too large.", 413, path)
+                request._body = bytes(chunks)
+        return secure_headers(await call_next(request), path)
+
+    @app.exception_handler(ValueError)
+    async def invalid(_request, exc):
+        return JSONResponse({"detail": str(exc)}, status_code=400)
+
+    @app.exception_handler(ProviderError)
+    async def provider_error(_request, exc):
+        return JSONResponse({"detail": str(exc)}, status_code=502)
+
+    def current_user(request: Request):
+        return workspace
+
+    def owned_job(user, job_id):
+        job = store.job(user["id"], job_id)
+        if not job:
+            raise HTTPException(404, "Video not found.")
+        return job
+
+    @app.get("/")
+    def home():
+        return FileResponse(STATIC / "index.html")
+
+    @app.get("/health")
+    def health():
+        return {"status": "ok"}
+
+    @app.get("/api/me")
+    def me(user=Depends(current_user)):
+        return {"username": user["username"], "csrf": user["csrf"],
+                "keys": store.key_status(user["id"])}
+
+    @app.put("/api/keys/{provider}")
+    def key(provider: Provider, body: KeyChange, user=Depends(current_user)):
+        store.set_key(user["id"], provider, body.key)
+        return {"keys": store.key_status(user["id"])}
+
+    @app.get("/api/models/{provider}")
+    def models(provider: Provider, refresh: bool = False, user=Depends(current_user)):
+        return catalog.get(provider, refresh)
+
+    @app.post("/api/uploads", status_code=201)
+    async def upload(request: Request, user=Depends(current_user)):
+        content = bytearray()
+        async for chunk in request.stream():
+            content.extend(chunk)
+            if len(content) > MAX_UPLOAD:
+                raise HTTPException(413, "Choose an image smaller than 20 MB.")
+        return await run_in_threadpool(save_image, store, user["id"], bytes(content))
+
+    @app.get("/api/uploads/{image_id}")
+    def image(image_id: str, user=Depends(current_user)):
+        upload = store.upload(user["id"], image_id)
+        if not upload:
+            raise HTTPException(404, "Image not found.")
+        return FileResponse(store.root / "uploads" / upload["filename"], media_type=upload["mime"])
+
+    @app.post("/api/jobs", status_code=202)
+    def generate(body: Generation, user=Depends(current_user)):
+        params = body.model_dump()
+        params["prompt"] = params["prompt"].strip()
+        if not params["prompt"]:
+            raise ValueError("Describe the video you want to create.")
+        catalog.validate(params)
+        if params["mode"] == "image":
+            if not params["image_id"] or not store.upload(user["id"], params["image_id"]):
+                raise ValueError("Upload a source image first.")
+        else:
+            params["image_id"] = None
+        key = store.get_key(user["id"], params["provider"])
+        if not key:
+            raise ValueError("Add your API key for this provider in Settings first.")
+        job_id = store.create_job(user["id"], params, key)
+        worker.wakeup.set()
+        return store.public_job(store.job(user["id"], job_id))
+
+    @app.get("/api/jobs")
+    def jobs(user=Depends(current_user)):
+        return {"jobs": [store.public_job(j) for j in store.list_jobs(user["id"])]}
+
+    @app.get("/api/jobs/{job_id}")
+    def job(job_id: str, user=Depends(current_user)):
+        return store.public_job(owned_job(user, job_id))
+
+    @app.post("/api/jobs/{job_id}/resume")
+    def resume(job_id: str, user=Depends(current_user)):
+        owned_job(user, job_id)
+        store.retry(user["id"], job_id)
+        worker.wakeup.set()
+        return {"ok": True}
+
+    @app.delete("/api/jobs/{job_id}")
+    def delete(job_id: str, user=Depends(current_user)):
+        owned_job(user, job_id)
+        store.delete_job(user["id"], job_id)
+        return {"ok": True}
+
+    @app.get("/api/jobs/{job_id}/video")
+    def video(job_id: str, download: bool = False, user=Depends(current_user)):
+        job = owned_job(user, job_id)
+        if not job["filename"] or job["state"] != "completed":
+            raise HTTPException(404, "The video is not ready.")
+        path = store.root / "videos" / job["filename"]
+        if not path.is_file():
+            raise HTTPException(404, "The saved video file is no longer available.")
+        return FileResponse(path, media_type="video/mp4",
+                            filename=f'{job["provider"]}_{job_id[:8]}.mp4' if download else None)
+
+    app.mount("/static", StaticFiles(directory=STATIC), name="static")
+    return app

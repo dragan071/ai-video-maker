@@ -2,21 +2,24 @@ __pycache__/
 *.py[cod]
 *.egg-info/
 
-# Virtualna okruženja
+# Virtual environments
 .venv/
 venv/
 
-# Lokalne postavke s API ključevima i osobnim putanjama
+# Local settings and credentials
 grok_video_settings.json
 grok_video_settings.json.tmp
+data/
+.env
+.env.*
 
-# Generirani video i nedovršena preuzimanja
+# Generated videos and incomplete downloads
 videos/
 *.mp4
 *.part
 *.mp4.part
 
-# Editori i logovi
+# Editors and logs
 .vscode/
 .idea/
 *.log

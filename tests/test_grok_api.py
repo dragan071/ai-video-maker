@@ -42,7 +42,7 @@ class GrokVideoClientTests(unittest.TestCase):
 
         self.assertEqual(request_id, "request-123")
         request = urlopen.call_args.args[0]
-        self.assertEqual(request.full_url, "https://api.x.ai/v1/videos/generations")
+        self.assertEqual(request.full_url, "https://api.grok.com/v1/videos/generations")
         self.assertEqual(request.get_header("Authorization"), "Bearer test-secret")
         payload = json.loads(request.data.decode("utf-8"))
         self.assertEqual(

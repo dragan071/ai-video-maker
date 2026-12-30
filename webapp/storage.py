@@ -1,0 +1,307 @@
+"""SQLite persistence, local accounts, and encrypted provider credentials."""
+
+from __future__ import annotations
+
+import hashlib
+import hmac
+import json
+import os
+import secrets
+import sqlite3
+import time
+import uuid
+from contextlib import contextmanager
+from pathlib import Path
+
+from cryptography.fernet import Fernet
+
+
+PROVIDERS = ("openrouter", "grok", "google")
+ACTIVE = ("queued", "submitting", "running", "downloading")
+
+
+def password_hash(password: str, salt: bytes | None = None) -> str:
+    salt = salt or secrets.token_bytes(16)
+    digest = hashlib.scrypt(password.encode(), salt=salt, n=16384, r=8, p=1)
+    return f"{salt.hex()}:{digest.hex()}"
+
+
+def password_matches(password: str, encoded: str) -> bool:
+    salt, _ = encoded.split(":")
+    return hmac.compare_digest(password_hash(password, bytes.fromhex(salt)), encoded)
+
+
+class Store:
+    def __init__(self, root: Path):
+        self.root = Path(root).resolve()
+        self.root.mkdir(parents=True, exist_ok=True, mode=0o700)
+        self.root.chmod(0o700)
+        for name in ("uploads", "videos"):
+            (self.root / name).mkdir(exist_ok=True, mode=0o700)
+        key_path = self.root / "secret.key"
+        if not key_path.exists():
+            if (self.root / "studio.sqlite3").exists():
+                raise RuntimeError("secret.key is missing. Restore it from your data backup.")
+            with key_path.open("xb") as destination:
+                os.chmod(key_path, 0o600)
+                destination.write(Fernet.generate_key())
+        self.cipher = Fernet(key_path.read_bytes())
+        self.path = self.root / "studio.sqlite3"
+        with self.db() as db:
+            db.executescript("""
+                PRAGMA journal_mode=WAL;
+                CREATE TABLE IF NOT EXISTS users (
+                    id TEXT PRIMARY KEY, username TEXT UNIQUE NOT NULL,
+                    password TEXT NOT NULL, created REAL NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS sessions (
+                    token TEXT PRIMARY KEY, user_id TEXT NOT NULL,
+                    csrf TEXT NOT NULL, expires REAL NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS credentials (
+                    user_id TEXT NOT NULL, provider TEXT NOT NULL, secret TEXT NOT NULL,
+                    PRIMARY KEY(user_id, provider)
+                );
+                CREATE TABLE IF NOT EXISTS uploads (
+                    id TEXT PRIMARY KEY, user_id TEXT NOT NULL, filename TEXT NOT NULL,
+                    mime TEXT NOT NULL, created REAL NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS jobs (
+                    id TEXT PRIMARY KEY, user_id TEXT NOT NULL,
+                    provider TEXT NOT NULL, params TEXT NOT NULL,
+                    secret TEXT NOT NULL, state TEXT NOT NULL,
+                    message TEXT NOT NULL DEFAULT '', remote TEXT,
+                    created REAL NOT NULL, updated REAL NOT NULL,
+                    filename TEXT, progress INTEGER, cost REAL
+                );
+                CREATE INDEX IF NOT EXISTS jobs_owner ON jobs(user_id, created);
+            """)
+        self.path.chmod(0o600)
+
+    @contextmanager
+    def db(self):
+        connection = sqlite3.connect(self.path, timeout=15)
+        connection.row_factory = sqlite3.Row
+        try:
+            with connection:
+                yield connection
+        finally:
+            connection.close()
+
+    def create_user(self, username: str, password: str) -> str:
+        if not 1 <= len(username) <= 40 or not all(c.isalnum() or c in "_-" for c in username):
+            raise ValueError("Use 1–40 letters, numbers, underscores or hyphens for the username.")
+        if not 12 <= len(password) <= 256:
+            raise ValueError("Use a password between 12 and 256 characters.")
+        user_id = uuid.uuid4().hex
+        with self.db() as db:
+            db.execute("INSERT INTO users VALUES (?, ?, ?, ?)",
+                       (user_id, username, password_hash(password), time.time()))
+        return user_id
+
+    def bootstrap(self):
+        with self.db() as db:
+            exists = db.execute("SELECT 1 FROM users LIMIT 1").fetchone()
+        if not exists:
+            password = secrets.token_urlsafe(18)
+            self.create_user("admin", password)
+            path = self.root / "first-login.txt"
+            with path.open("x", encoding="utf-8") as destination:
+                path.chmod(0o600)
+                destination.write(f"Username: admin\nPassword: {password}\n")
+                destination.write("\nChange this password in Settings after signing in.\n")
+
+    def login(self, username: str, password: str) -> tuple[str, str] | None:
+        with self.db() as db:
+            user = db.execute("SELECT * FROM users WHERE username=?", (username,)).fetchone()
+            if not user or not password_matches(password, user["password"]):
+                return None
+            token = secrets.token_urlsafe(32)
+            csrf = secrets.token_urlsafe(32)
+            db.execute("DELETE FROM sessions WHERE expires < ?", (time.time(),))
+            db.execute("INSERT INTO sessions VALUES (?, ?, ?, ?)",
+                       (hashlib.sha256(token.encode()).hexdigest(), user["id"], csrf,
+                        time.time() + 7 * 86400))
+        return token, csrf
+
+    def session(self, token: str):
+        if not token:
+            return None
+        with self.db() as db:
+            row = db.execute("""
+                SELECT users.id, users.username, sessions.csrf
+                FROM sessions JOIN users ON users.id=sessions.user_id
+                WHERE token=? AND expires>?
+            """, (hashlib.sha256(token.encode()).hexdigest(), time.time())).fetchone()
+        return dict(row) if row else None
+
+    def logout(self, token: str):
+        with self.db() as db:
+            db.execute("DELETE FROM sessions WHERE token=?",
+                       (hashlib.sha256(token.encode()).hexdigest(),))
+
+    def change_password(self, user_id: str, old: str, new: str):
+        if not 12 <= len(new) <= 256:
+            raise ValueError("Use a password between 12 and 256 characters.")
+        with self.db() as db:
+            user = db.execute("SELECT * FROM users WHERE id=?", (user_id,)).fetchone()
+            if not password_matches(old, user["password"]):
+                raise ValueError("The current password is incorrect.")
+            db.execute("UPDATE users SET password=? WHERE id=?", (password_hash(new), user_id))
+            db.execute("DELETE FROM sessions WHERE user_id=?", (user_id,))
+        if user["username"] == "admin":
+            (self.root / "first-login.txt").unlink(missing_ok=True)
+
+    def encrypt(self, value: str) -> str:
+        return self.cipher.encrypt(value.encode()).decode()
+
+    def decrypt(self, value: str) -> str:
+        return self.cipher.decrypt(value.encode()).decode()
+
+    def set_key(self, user_id: str, provider: str, key: str):
+        if provider not in PROVIDERS:
+            raise ValueError("Unknown provider.")
+        with self.db() as db:
+            if key.strip():
+                db.execute("INSERT OR REPLACE INTO credentials VALUES (?, ?, ?)",
+                           (user_id, provider, self.encrypt(key.strip())))
+            else:
+                db.execute("DELETE FROM credentials WHERE user_id=? AND provider=?",
+                           (user_id, provider))
+
+    def get_key(self, user_id: str, provider: str) -> str:
+        with self.db() as db:
+            row = db.execute("SELECT secret FROM credentials WHERE user_id=? AND provider=?",
+                             (user_id, provider)).fetchone()
+        return self.decrypt(row["secret"]) if row else ""
+
+    def key_status(self, user_id: str) -> dict:
+        with self.db() as db:
+            saved = {r["provider"] for r in db.execute(
+                "SELECT provider FROM credentials WHERE user_id=?", (user_id,))}
+        return {p: p in saved for p in PROVIDERS}
+
+    def add_upload(self, user_id: str, upload_id: str, filename: str, mime: str):
+        with self.db() as db:
+            db.execute("INSERT INTO uploads VALUES (?, ?, ?, ?, ?)",
+                       (upload_id, user_id, filename, mime, time.time()))
+
+    def upload(self, user_id: str, upload_id: str):
+        with self.db() as db:
+            row = db.execute("SELECT * FROM uploads WHERE id=? AND user_id=?",
+                             (upload_id, user_id)).fetchone()
+        return dict(row) if row else None
+
+    def create_job(self, user_id: str, params: dict, key: str) -> str:
+        job_id = uuid.uuid4().hex
+        now = time.time()
+        with self.db() as db:
+            db.execute("BEGIN IMMEDIATE")
+            count = db.execute(
+                "SELECT COUNT(*) FROM jobs WHERE user_id=? AND state IN (?, ?, ?, ?)",
+                (user_id, *ACTIVE)).fetchone()[0]
+            if count >= 4:
+                raise ValueError("You already have four active jobs. Wait for one to finish.")
+            db.execute("""INSERT INTO jobs
+                (id,user_id,provider,params,secret,state,created,updated,message)
+                VALUES (?,?,?,?,?,'queued',?,?,'Waiting in queue')
+            """, (job_id, user_id, params["provider"], json.dumps(params),
+                  self.encrypt(key), now, now))
+        return job_id
+
+    @staticmethod
+    def decode_job(row):
+        if not row:
+            return None
+        job = dict(row)
+        job["params"] = json.loads(job["params"])
+        job["remote"] = json.loads(job["remote"]) if job["remote"] else None
+        return job
+
+    def job(self, user_id: str, job_id: str):
+        with self.db() as db:
+            row = db.execute("SELECT * FROM jobs WHERE id=? AND user_id=?",
+                             (job_id, user_id)).fetchone()
+        return self.decode_job(row)
+
+    def list_jobs(self, user_id: str):
+        with self.db() as db:
+            return [self.decode_job(row) for row in db.execute(
+                "SELECT * FROM jobs WHERE user_id=? ORDER BY created DESC LIMIT 100",
+                (user_id,))]
+
+    def update_job(self, job_id: str, **fields):
+        allowed = {"state", "message", "remote", "filename", "progress", "cost", "secret"}
+        if not fields or set(fields) - allowed:
+            raise ValueError("Invalid job update.")
+        if "remote" in fields:
+            fields["remote"] = json.dumps(fields["remote"])
+        fields["updated"] = time.time()
+        with self.db() as db:
+            db.execute("UPDATE jobs SET " + ",".join(f"{k}=?" for k in fields) + " WHERE id=?",
+                       (*fields.values(), job_id))
+
+    def recover(self):
+        # A crashed submission may already have been billed: never resubmit it.
+        with self.db() as db:
+            db.execute("""UPDATE jobs SET state='queued', message='Resuming saved request'
+                WHERE remote IS NOT NULL AND state IN
+                    ('running','downloading','submitting','interrupted')""")
+            db.execute("""UPDATE jobs SET state='interrupted',
+                message='Server stopped during submission. Check your provider before generating again.'
+                WHERE state IN ('submitting','running','downloading') AND remote IS NULL""")
+
+    def claim(self):
+        with self.db() as db:
+            db.execute("BEGIN IMMEDIATE")
+            row = db.execute("SELECT * FROM jobs WHERE state='queued' ORDER BY created LIMIT 1").fetchone()
+            if row:
+                db.execute("UPDATE jobs SET state='submitting', updated=? WHERE id=?",
+                           (time.time(), row["id"]))
+        return self.decode_job(row)
+
+    def retry(self, user_id: str, job_id: str):
+        with self.db() as db:
+            db.execute("BEGIN IMMEDIATE")
+            job = self.decode_job(db.execute("SELECT * FROM jobs WHERE id=? AND user_id=?",
+                                            (job_id, user_id)).fetchone())
+            if not job or job["state"] not in ("failed", "interrupted") or not job["remote"]:
+                raise ValueError("This job has no saved request to resume.")
+            if job["remote"].get("terminal"):
+                raise ValueError("The provider has ended this job. Create a new video instead.")
+            db.execute("UPDATE jobs SET state='queued', message='Resuming saved request' WHERE id=?",
+                       (job_id,))
+
+    def delete_job(self, user_id: str, job_id: str):
+        with self.db() as db:
+            db.execute("BEGIN IMMEDIATE")
+            row = db.execute("SELECT * FROM jobs WHERE id=? AND user_id=?",
+                             (job_id, user_id)).fetchone()
+            if not row:
+                raise ValueError("Video not found.")
+            if row["state"] in ACTIVE:
+                raise ValueError("Wait for this job to finish before deleting it.")
+            db.execute("DELETE FROM jobs WHERE id=?", (job_id,))
+            remaining = db.execute("SELECT params FROM jobs WHERE user_id=?",
+                                   (user_id,)).fetchall()
+        if row["filename"]:
+            (self.root / "videos" / row["filename"]).unlink(missing_ok=True)
+        (self.root / "videos" / f"{job_id}.mp4.part").unlink(missing_ok=True)
+        # Remove the source upload once no remaining job refers to it.
+        image_id = json.loads(row["params"]).get("image_id")
+        if image_id and not any(json.loads(r["params"]).get("image_id") == image_id
+                                for r in remaining):
+            upload = self.upload(user_id, image_id)
+            with self.db() as db:
+                db.execute("DELETE FROM uploads WHERE id=? AND user_id=?", (image_id, user_id))
+            if upload:
+                (self.root / "uploads" / upload["filename"]).unlink(missing_ok=True)
+
+    @staticmethod
+    def public_job(job: dict) -> dict:
+        remote = job["remote"] or {}
+        return {**{k: job[k] for k in (
+            "id", "provider", "params", "state", "message", "created", "updated", "progress", "cost"
+        )}, "has_video": bool(job["filename"]),
+            "can_resume": bool(remote) and not remote.get("terminal", False)
+                          and job["state"] in ("failed", "interrupted")}

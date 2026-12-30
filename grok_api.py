@@ -16,7 +16,7 @@ from typing import Callable
 from image_input import encode_image
 
 
-API_BASE_URL = "https://api.x.ai/v1"
+API_BASE_URL = "https://api.grok.com/v1"
 USER_AGENT = "AIVideoMaker/2.0"
 
 VIDEO_MODELS = {

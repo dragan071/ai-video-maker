@@ -1,0 +1,106 @@
+"""Single background worker with durable job records and safe restart recovery."""
+
+from __future__ import annotations
+
+import threading
+import time
+
+from grok_api import GrokAPIError
+from image_input import ImageInputError
+from webapp.providers import ProviderError
+
+
+class Worker:
+    def __init__(self, store, providers, poll_interval: float = 10):
+        self.store = store
+        self.providers = providers
+        self.poll_interval = poll_interval
+        self.stop = threading.Event()
+        self.wakeup = threading.Event()
+        self.thread = threading.Thread(target=self.run, daemon=True, name="video-worker")
+
+    def start(self):
+        self.store.recover()
+        self.thread.start()
+
+    def close(self):
+        self.stop.set()
+        self.wakeup.set()
+        self.thread.join(timeout=3)
+
+    def run(self):
+        while not self.stop.is_set():
+            try:
+                job = self.store.claim()
+            except Exception:
+                # A transient database error must not kill the worker thread.
+                self.stop.wait(2)
+                continue
+            if job:
+                try:
+                    self.process(job)
+                except Exception:
+                    # Last-resort guard: logging/updating can itself fail.
+                    try:
+                        self.store.update_job(
+                            job["id"], state="interrupted",
+                            message="An unexpected error occurred. Check the saved request before generating again.")
+                    except Exception:
+                        pass
+                    self.stop.wait(1)
+            else:
+                self.wakeup.wait(2)
+                self.wakeup.clear()
+
+    def process(self, job):
+        job_id = job["id"]
+        remote = job["remote"]
+        key = ""
+        try:
+            key = self.store.decrypt(job["secret"])
+            params = job["params"]
+            if not remote:
+                image = None
+                if params.get("image_id"):
+                    upload = self.store.upload(job["user_id"], params["image_id"])
+                    if not upload:
+                        raise ProviderError("The source image is no longer available.")
+                    image = self.store.root / "uploads" / upload["filename"]
+                self.store.update_job(job_id, message="Submitting to provider")
+                remote = self.providers.submit(params, key, image, job_id)
+                self.store.update_job(job_id, remote=remote)
+            self.store.update_job(job_id, state="running", message="Generating your video")
+            deadline = time.monotonic() + 30 * 60
+            while not self.stop.is_set():
+                result = self.providers.poll(job["provider"], remote, key)
+                if result["ready"]:
+                    self.store.update_job(job_id, state="downloading", message="Saving your video",
+                                          cost=result.get("cost"))
+                    filename = f"{job_id}.mp4"
+                    self.providers.download(job["provider"], result, key,
+                                            self.store.root / "videos" / filename, self.stop)
+                    self.store.update_job(job_id, state="completed", message="Ready to watch",
+                                          filename=filename, progress=100, secret="")
+                    return
+                self.store.update_job(job_id, progress=result.get("progress"))
+                if time.monotonic() > deadline:
+                    raise ProviderError("Still waiting after 30 minutes. Use Resume to check this request again.")
+                self.stop.wait(self.poll_interval)
+            raise InterruptedError
+        except InterruptedError:
+            self.store.update_job(job_id, state="interrupted", message="Paused when the server stopped")
+        except (ProviderError, GrokAPIError, ImageInputError, OSError) as exc:
+            message = str(exc).replace(key, "[redacted]") if key else str(exc)
+            if not remote:
+                message += " No request ID was saved; check your provider before generating again."
+                self.store.update_job(job_id, state="interrupted", message=message[:600])
+            elif isinstance(exc, ProviderError) and exc.terminal:
+                # Terminal jobs cannot be resumed, so the key is no longer needed.
+                remote["terminal"] = True
+                self.store.update_job(job_id, state="failed", message=message[:600],
+                                      remote=remote, secret="")
+            else:
+                self.store.update_job(job_id, state="failed", message=message[:600])
+        except Exception:
+            self.store.update_job(job_id, state="interrupted",
+                                  message="An unexpected error occurred. Check the saved request before generating again.")
