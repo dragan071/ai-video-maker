@@ -6,15 +6,12 @@ __pycache__/
 .venv/
 venv/
 
-# Local settings and credentials
-grok_video_settings.json
-grok_video_settings.json.tmp
+# Local data, credentials and environment
 data/
 .env
 .env.*
 
-# Generated videos and incomplete downloads
-videos/
+# Generated or partial media
 *.mp4
 *.part
 *.mp4.part
