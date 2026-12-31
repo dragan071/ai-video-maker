@@ -58,7 +58,7 @@ async function api(path, options = {}) {
     if (response.status === 403 && method !== "GET" && attempt === 0) {
       try { await refreshToken(); continue; } catch {}
     }
-    throw new Error(typeof data.detail === "string" ? data.detail : "Check the values and try again.");
+    throw Object.assign(new Error(typeof data.detail === "string" ? data.detail : "Check the values and try again."), {status:response.status});
   }
   throw new Error("The server rejected the request. Reload the page.");
 }
@@ -84,6 +84,9 @@ function navigate() {
   $$(".page").forEach(page => { page.hidden = page.id !== `page-${name}`; });
   $$("[data-page]").forEach(link => { link.classList.toggle("active", link.dataset.page === name); if (link.dataset.page === name) link.setAttribute("aria-current", "page"); else link.removeAttribute("aria-current"); });
   $("#page-name").textContent = name[0].toUpperCase() + name.slice(1);
+  if (name === "library") loadLibrary();
+  if (name === "settings") loadStorage();
+  if (name !== "create") { $("#result-video").pause(); $("#video-source-preview").pause(); }
 }
 window.addEventListener("hashchange", navigate);
 function fillSelect(selector, values, preferred, labels = value => value) {
@@ -137,6 +140,10 @@ function syncImages() {
     $("#images-hint").textContent = count > (model?.max_references || 0)
       ? "Remove extra images or choose another provider."
       : `Add ${required === limit ? required : `${required}–${limit}`} image${limit > 1 ? "s" : ""}. Describe what to change and what to keep.`;
+    const limits = model?.input_limits || {};
+    if (limits.min_edge) $("#images-hint").textContent += ` Minimum side: ${limits.min_edge}px.`;
+    if (limits.max_edge) $("#images-hint").textContent += ` Maximum side: ${limits.max_edge}px.`;
+    if (limits.max_pixels) $("#images-hint").textContent += ` Up to ${limits.max_pixels.toLocaleString()} pixels.`;
     return;
   }
   $("#reference-choice").hidden = count !== 1 || !modes.includes("image") || !modes.includes("references");
@@ -211,6 +218,7 @@ function setMode(mode) {
   renderModels();
 }
 async function loadModels(refresh = false) {
+  clearModelSearch();
   const sequence = ++modelsRequest;
   const provider = $("#provider").value;
   state.loading = true; state.models = [];
@@ -232,6 +240,7 @@ async function loadModels(refresh = false) {
   }
 }
 function renderModels() {
+  clearModelSearch();
   let models = state.models.filter(model => supportsMode(model, state.mode));
   if (state.mode === "image" && state.images.length > 1) {
     const compatible = models.filter(model => model.max_references >= state.images.length);
@@ -257,6 +266,28 @@ function renderModels() {
   }
   renderOptions();
 }
+function clearModelSearch() {
+  $("#model-search").value = "";
+  $("#model-matches").hidden = true;
+  $("#model-matches").replaceChildren();
+}
+$("#model-search").addEventListener("input", event => {
+  const query = event.target.value.trim().toLowerCase();
+  const list = $("#model-matches");
+  list.hidden = !query;
+  const options = Array.from($("#model").options).filter(option => option.value &&
+    `${option.text} ${option.value}`.toLowerCase().includes(query));
+  list.replaceChildren(...options.map(option => action(option.text, () => {
+    $("#model").value = option.value;
+    $("#model").dispatchEvent(new Event("change"));
+    $("#model").focus();
+  })));
+  if (!options.length) list.textContent = "No compatible models match.";
+});
+$("#model-search").addEventListener("keydown", event => {
+  if (event.key === "Escape") { event.preventDefault(); clearModelSearch(); }
+  if (event.key === "Enter") { event.preventDefault(); $("#model-matches button")?.click(); }
+});
 function renderOptions() {
   const model = currentModel();
   if (!model) { updateGenerate(); return; }
@@ -323,16 +354,17 @@ function updateOptionControls() {
 function updateVideoSourceUI(model) {
   const uploadAllowed = Boolean(model && model.video_upload);
   const direct = $("#provider").value === "grok";
+  if (uploadAllowed && state.video) $("#video-url").value = "";
   $("#local-video").hidden = uploadAllowed || !state.models.some(item => item.video_upload);
   $("#video-file").accept = direct ? "video/mp4" : "video/mp4,video/webm";
   $("#video-zone span:last-of-type").textContent = direct ? "MP4 · up to 50 MB" : "MP4 or WebM · up to 50 MB";
-  if (!uploadAllowed && (state.video || state.videoUploading)) clearVideoSelection();
   $("#video-upload-block").hidden = !uploadAllowed;
+  if (!uploadAllowed) $("#video-source-preview").pause();
   $("#video-hint").textContent = direct
     ? `Upload an MP4 (H.264, H.265 or AV1) or paste its HTTPS URL. ${$("#task").value === "edit" ? "Edit: up to 8.7 seconds." : "Extend: source 2–15 seconds, add 2–10 seconds."}`
     : uploadAllowed
     ? "Upload a local clip (Gemini Omni) or paste a public HTTPS video URL. Large uploads can take a moment."
-    : "This model needs a public HTTPS video URL. Local video upload is available with OpenRouter Gemini Omni models.";
+    : "This model needs a public HTTPS video URL." + (state.video ? " Your local clip is kept for compatible models." : " Select Gemini Omni for local files.");
 }
 $("#local-video").addEventListener("click", () => {
   const model = state.models.find(m => m.video_upload && m.id.includes("1.2")) || state.models.find(m => m.video_upload);
@@ -345,7 +377,7 @@ function updateGenerate() {
     ? state.images.length > 0 && !state.imageUploading && model?.modes.includes(requestMode())
       && (state.output === "image" ? state.images.length >= model.min_references && state.images.length <= model.max_references
         : requestMode() !== "references" || state.images.length <= model.max_references)
-    : state.mode === "video" ? !state.videoUploading && (Boolean(state.video) || Boolean($("#video-url").value.trim()))
+    : state.mode === "video" ? !state.videoUploading && (Boolean(model?.video_upload && state.video) || Boolean($("#video-url").value.trim()))
     : true;
   $("#key-notice").hidden = Boolean(state.keys[provider]);
   $("#generate").disabled = state.sending || state.loading || !model || !state.keys[provider] || !modeReady;
@@ -354,7 +386,7 @@ $$("[data-mode]").forEach(button => button.addEventListener("click", () => {
   if (!button.disabled) setMode(button.dataset.mode);
 }));
 $("#provider").addEventListener("change", () => { ["#duration", "#resolution", "#aspect"].forEach(id => $(id).replaceChildren()); loadModels(); });
-$("#model").addEventListener("change", () => { renderOptions(); savePreferences(); });
+$("#model").addEventListener("change", () => { clearModelSearch(); renderOptions(); savePreferences(); });
 $("#as-reference").addEventListener("change", updateOptionControls);
 $("#task").addEventListener("change", () => { updateOptionControls(); savePreferences(); });
 ["#duration", "#resolution", "#aspect"].forEach(id => $(id).addEventListener("change", () => { savePreferences(); updateOptionControls(); }));
@@ -467,8 +499,12 @@ document.addEventListener("paste", event => {
   if (state.mode === "video") setMode("image");
   addImages(images);
 });
+let originalClip = null, trimStop = null;
+$("#trim-form").addEventListener("submit", event => event.preventDefault());
 function clearVideoSelection() {
   videoRequest++;
+  originalClip = null; trimStop = null;
+  $("#trim-controls").hidden = true; $("#trim-controls").open = false;
   state.video = null; state.videoUploading = false;
   const input = $("#video-file"); input.value = ""; input.disabled = false;
   const preview = $("#video-source-preview");
@@ -477,6 +513,58 @@ function clearVideoSelection() {
   $("#video-zone strong").textContent = "Choose a source video";
   updateGenerate();
 }
+function selectClip(result, name) {
+  state.video = result.id;
+  trimStop = null;
+  $("#video-source-preview").src = result.url;
+  $("#video-name").textContent = name;
+  $("#video-details").textContent = result.bytes >= 1048576
+    ? `${(result.bytes / 1048576).toFixed(1)} MB · Ready`
+    : `${Math.max(1, Math.round(result.bytes / 1024))} KB · Ready`;
+  $("#video-preview").hidden = false; $("#video-zone").hidden = true;
+  $("#trim-controls").hidden = false;
+  $("#trim-start").value = "0"; $("#trim-end").value = "";
+  $("#restore-clip").hidden = !originalClip || result.id === originalClip.id;
+}
+const clipPlayer = $("#video-source-preview");
+clipPlayer.addEventListener("loadedmetadata", () => {
+  if (Number.isFinite(clipPlayer.duration)) $("#trim-end").value = clipPlayer.duration.toFixed(3);
+});
+clipPlayer.addEventListener("timeupdate", () => {
+  if (trimStop !== null && clipPlayer.currentTime >= trimStop) { clipPlayer.pause(); trimStop = null; }
+});
+function trimRange() {
+  const start = $("#trim-start").valueAsNumber, end = $("#trim-end").valueAsNumber;
+  if (!(start >= 0 && end > start && end - start <= 300 && end - start >= 0.1)
+      || (Number.isFinite(clipPlayer.duration) && end > clipPlayer.duration + 0.001)) {
+    toast("Choose a valid range within the video (0.1–300 seconds).", true);
+    return null;
+  }
+  return {start, end};
+}
+$("#preview-trim").addEventListener("click", async () => {
+  const range = trimRange(); if (!range) return;
+  try { clipPlayer.currentTime = range.start; trimStop = range.end; await clipPlayer.play(); }
+  catch { toast("This browser cannot preview the source clip.", true); }
+});
+$("#restore-clip").addEventListener("click", () => {
+  if (!state.videoUploading && originalClip) selectClip(originalClip, originalClip.name);
+});
+$("#apply-trim").addEventListener("click", async () => {
+  const range = trimRange(); if (!range || !state.video || state.videoUploading) return;
+  const sequence = ++videoRequest;
+  clipPlayer.pause();
+  state.videoUploading = true; updateGenerate();
+  $("#apply-trim").textContent = "Trimming…";
+  try {
+    const result = await api(`/api/uploads/${state.video}/trim`, {method:"POST", body: JSON.stringify(range)});
+    if (sequence === videoRequest) selectClip(result, `Trimmed · ${originalClip?.name || "video.mp4"}`);
+  } catch (error) { if (sequence === videoRequest) toast(error.message, true); }
+  finally {
+    if (sequence === videoRequest) { state.videoUploading = false; updateGenerate(); }
+    $("#apply-trim").textContent = "Apply trim";
+  }
+});
 async function uploadVideo(file) {
   if (!file) return;
   if (file.size > 50 * 1024 * 1024) return toast("Choose a video smaller than 50 MB.", true);
@@ -487,13 +575,8 @@ async function uploadVideo(file) {
   try {
     const result = await api("/api/uploads/videos", {method: "POST", body: file, headers: {"Content-Type": file.type || "application/octet-stream"}});
     if (sequence !== videoRequest) return;
-    state.video = result.id;
-    const preview = $("#video-source-preview"); preview.src = result.url;
-    $("#video-name").textContent = file.name;
-    $("#video-details").textContent = result.bytes >= 1048576
-      ? `${(result.bytes / 1048576).toFixed(1)} MB · Ready`
-      : `${Math.max(1, Math.round(result.bytes / 1024))} KB · Ready`;
-    $("#video-preview").hidden = false; $("#video-zone").hidden = true;
+    originalClip = {...result, name:file.name};
+    selectClip(result, file.name);
   } catch (error) { if (sequence === videoRequest) toast(error.message, true); }
   finally {
     if (sequence === videoRequest) {
@@ -507,16 +590,42 @@ async function uploadVideo(file) {
 $("#video-file").addEventListener("change", event => uploadVideo(event.target.files[0]));
 $("#remove-video").addEventListener("click", clearVideoSelection);
 $("#video-url").addEventListener("input", () => {
-  if ($("#video-url").value.trim() && (state.video || state.videoUploading)) clearVideoSelection();
+  if (currentModel()?.video_upload && $("#video-url").value.trim() && (state.video || state.videoUploading)) clearVideoSelection();
   updateGenerate();
 });
+let pendingSubmission = null;
+async function submitJob(path, payload) {
+  const signature = JSON.stringify(payload);
+  if (pendingSubmission?.signature !== signature) {
+    const bytes = crypto.getRandomValues(new Uint8Array(16));
+    pendingSubmission = {signature, request_id: Array.from(bytes, b => b.toString(16).padStart(2,"0")).join("")};
+  }
+  payload.request_id = pendingSubmission.request_id;
+  const send = () => api(path, {method:"POST", body: JSON.stringify(payload)});
+  try {
+    let result;
+    try { result = await send(); }
+    catch (error) {
+      if (error.status !== 409) throw error;
+      if (!confirm(`${error.message} Submit again and spend additional credit?`)) return null;
+      result = await api(path, {method:"POST", body: JSON.stringify({...payload, allow_repeat:true})});
+    }
+    if (!result?.id || !result.params || !result.state) throw new Error("Incomplete server response. Check Library before retrying.");
+    pendingSubmission = null;
+    return result;
+  } catch (error) {
+    if (error.status && error.status < 500) pendingSubmission = null;
+    throw error;
+  }
+}
 $("#create-form").addEventListener("submit", async event => {
   event.preventDefault(); if ($("#generate").disabled) return;
   const mode = requestMode();
   state.sending = true; updateGenerate();
   try {
     const still = state.output === "image";
-    const job = await api(still ? "/api/images/jobs" : "/api/jobs", {method: "POST", body: JSON.stringify({
+    const local = state.mode === "video" && currentModel().video_upload && state.video;
+    const job = await submitJob(still ? "/api/images/jobs" : "/api/jobs", {
       provider: $("#provider").value, model: $("#model").value, mode,
       prompt: $("#prompt").value,
       resolution: $("#resolution").value, aspect_ratio: $("#aspect").value,
@@ -525,11 +634,12 @@ $("#create-form").addEventListener("submit", async event => {
       audio: $("#audio").value,
       image_id: mode === "image" ? state.images[0].id : null,
       image_ids: mode === "references" ? state.images.map(item => item.id) : [],
-      video_id: state.mode === "video" ? state.video : null,
-      video_url: state.mode === "video" && !state.video ? $("#video-url").value.trim() : null,
+      video_id: local || null,
+      video_url: state.mode === "video" && !local ? $("#video-url").value.trim() : null,
       task: state.mode === "video" ? ($("#task").value || "generate") : "generate"
       })
-    })});
+    });
+    if (!job) return;
     state.selected = job.id; savePreferences(); showJob(job);
     toast("Added to your queue. Your server will take it from here.");
     await pollJobs();
@@ -542,6 +652,16 @@ function action(label, callback, className = "") {
   button.addEventListener("click", async () => { button.disabled = true; try { await callback(); } catch (error) { toast(error.message, true); } finally { button.disabled = false; } });
   return button;
 }
+function forgetUploads(ids) {
+  const removed = new Set(ids);
+  if (removed.has(state.video)) clearVideoSelection();
+  else if (removed.has(originalClip?.id)) { originalClip = null; $("#restore-clip").hidden = true; }
+  if (state.images.some(image => removed.has(image.id))) {
+    state.images = state.images.filter(image => !removed.has(image.id));
+    if (!state.images.length) $("#as-reference").checked = false;
+    renderImages();
+  }
+}
 function actionsFor(job, includePreview = false) {
   const row = element("div", undefined, "action-row");
   if (includePreview) row.append(action(job.has_video ? "Watch" : job.has_image ? "View image" : "View job", () => {
@@ -549,6 +669,14 @@ function actionsFor(job, includePreview = false) {
     $(".output-panel").scrollIntoView({behavior:"smooth", block:"start"});
   }));
   else row.append(action("Close preview", () => { state.selected = null; clearPreview(); }));
+  if (!includePreview && (job.has_image || job.has_video)) {
+    row.append(action("Fullscreen", async () => {
+      const stage = $("#preview-stage");
+      try { await stage.requestFullscreen(); }
+      catch { stage.classList.add("expanded"); }
+      $("#exit-fullscreen").focus();
+    }));
+  }
   if (job.has_image) {
     if (navigator.clipboard?.write && window.ClipboardItem) row.append(action("Copy image", async () => {
       const png = fetch(`/api/jobs/${job.id}/image`).then(response => {
@@ -558,7 +686,7 @@ function actionsFor(job, includePreview = false) {
       await navigator.clipboard.write([new ClipboardItem({"image/png": png})]);
       toast("Image copied. Paste it into Create to use it.");
     }));
-    row.append(action("Edit image", async () => {
+    const useImage = async output => {
       if (state.imageUploading) return toast("Wait for uploads to finish.", true);
       if (state.images.length && !confirm("Replace the current input images with this one?")) return;
       const source = await api(`/api/jobs/${job.id}/source`, {method:"POST"});
@@ -567,12 +695,13 @@ function actionsFor(job, includePreview = false) {
       $("#as-reference").checked = false;
       location.hash = "create"; navigate();
       $("#prompt").value = ""; $("#prompt").dispatchEvent(new Event("input"));
-      const loading = setOutput("image", "image");
+      const loading = setOutput(output, "image");
       renderImages();
       $("#prompt").focus();
       $("#create-form").scrollIntoView({behavior:"smooth"});
       await loading;
-    }));
+    };
+    row.append(action("Edit image", () => useImage("image")), action("Animate image", () => useImage("video")));
     for (const format of ["png","jpeg","webp"]) {
       const link = element("a", `↓ ${format.toUpperCase()}`);
       link.href = `/api/jobs/${job.id}/image?download=true&format=${format}`;
@@ -586,19 +715,22 @@ function actionsFor(job, includePreview = false) {
   if (!["queued", "submitting", "running", "downloading"].includes(job.state)) row.append(action("Delete", async () => {
     if (!confirm("Delete this job and its saved result from your studio?")) return;
     const result = await api(`/api/jobs/${job.id}`, {method:"DELETE"});
-    const removed = new Set(result.removed_uploads);
-    if (removed.has(state.video)) clearVideoSelection();
-    if (state.images.some(image => removed.has(image.id))) {
-      state.images = state.images.filter(image => !removed.has(image.id));
-      if (!state.images.length) $("#as-reference").checked = false;
-      renderImages();
-    }
+    forgetUploads(result.removed_uploads);
     if (state.selected === job.id) { state.selected = null; clearPreview(); }
     await pollJobs();
+    if (!$("#page-library").hidden) await loadLibrary();
   }, "danger"));
   return row;
 }
+function exitPreview() {
+  const stage = $("#preview-stage");
+  if (document.fullscreenElement === stage) document.exitFullscreen();
+  stage.classList.remove("expanded");
+}
+$("#exit-fullscreen").addEventListener("click", exitPreview);
+document.addEventListener("keydown", event => { if (event.key === "Escape") exitPreview(); });
 function clearPreview() {
+  exitPreview();
   $("#result-image").hidden = true; $("#result-image").removeAttribute("src");
   updateOptionControls();
   $("#result-video").pause(); $("#result-video").removeAttribute("src"); $("#result-video").load();
@@ -671,34 +803,70 @@ function card(job) {
 function empty(title, message) {
   const node = element("div", undefined, "empty-library"); node.append(element("h3", title), element("p", message)); return node;
 }
+let libraryPage = 1, libraryRequest = 0, libraryTimer;
+async function loadLibrary(page = libraryPage) {
+  const sequence = ++libraryRequest;
+  const query = new URLSearchParams({page, q:$("#library-search").value, media:$("#library-type").value, status:$("#library-filter").value});
+  try {
+    const result = await api(`/api/library?${query}`);
+    if (sequence !== libraryRequest) return;
+    libraryPage = result.page;
+    $("#library-jobs").replaceChildren(...(result.jobs.length ? result.jobs.map(card) : [empty("No matching creations.", "Try another filter or create something new.")]));
+    $("#page-count").textContent = `${result.total} jobs · ${result.page} / ${result.pages}`;
+    $("#previous-page").disabled = result.page === 1;
+    $("#next-page").disabled = result.page >= result.pages;
+  } catch (error) { if (sequence === libraryRequest) toast(error.message, true); }
+}
+$("#previous-page").addEventListener("click", () => loadLibrary(libraryPage - 1));
+$("#next-page").addEventListener("click", () => loadLibrary(libraryPage + 1));
+$("#library-search").maxLength = 500;
+$("#library-search").addEventListener("input", () => {
+  clearTimeout(libraryTimer); libraryTimer = setTimeout(() => loadLibrary(1), 250);
+});
+for (const id of ["#library-filter","#library-type"]) $(id).addEventListener("change", () => loadLibrary(1));
 function renderLibrary() {
-  const query = $("#library-search").value.toLowerCase(), filter = $("#library-filter").value;
-  const jobs = state.jobs.filter(job => (job.params.prompt + job.params.model).toLowerCase().includes(query)).filter(job => filter === "all" || (filter === "active" ? ["queued","submitting","running","downloading"].includes(job.state) : filter === "failed" ? ["failed","interrupted"].includes(job.state) : job.state === filter));
-  const type = $("#library-type").value;
-  const matches = jobs.filter(job => type === "all" || (job.params.output || "video") === type);
-  $("#library-jobs").replaceChildren(...(matches.length ? matches.map(card) : [empty("No matching creations.", "Try another filter or create something new.")]));
+  if (!$("#page-library").hidden) loadLibrary();
   const recent = state.jobs.filter(job => ["queued","submitting","running","downloading"].includes(job.state));
   $("#queue-heading").hidden = !recent.length;
   $("#recent-jobs").replaceChildren(...recent.map(card));
-  $("#library-count").textContent = state.jobs.length;
+  $("#library-count").textContent = state.total ?? state.jobs.length;
 }
-$("#library-search").addEventListener("input", renderLibrary);
-$("#library-filter").addEventListener("change", renderLibrary);
-$("#library-type").addEventListener("change", renderLibrary);
+async function loadStorage() {
+  try {
+    const info = await api("/api/storage");
+    const mb = bytes => (bytes / 1048576).toFixed(1);
+    $("#storage-info").textContent = `${mb(info.bytes)} MB of media · ${info.unused} unused uploads older than 24 hours (${mb(info.unused_bytes)} MB)`;
+    $("#cleanup-uploads").disabled = !info.unused;
+  } catch (error) { $("#storage-info").textContent = error.message; }
+}
+$("#cleanup-uploads").addEventListener("click", async () => {
+  if (!confirm("Remove uploads older than 24 hours that no job uses? This can include drafts on other devices.")) return;
+  $("#cleanup-uploads").disabled = true;
+  try {
+    const result = await api("/api/storage/cleanup", {method:"POST"});
+    forgetUploads(result.removed_uploads);
+    toast(`Removed ${result.removed} unused uploads.`);
+  } catch (error) { toast(error.message, true); }
+  finally { await loadStorage(); }
+});
+let pollSequence = 0;
 async function pollJobs() {
+  const sequence = ++pollSequence;
   clearTimeout(pollTimer);
   if (!state.user) return;
   try {
-    const result = await api("/api/jobs");
-    if (!state.user) return;
+    const selected = state.selected;
+    const result = await api("/api/jobs" + (selected ? `?selected=${selected}` : ""));
+    if (!state.user || sequence !== pollSequence) return;
     syncKeyStatus(result.keys);
     state.jobs = result.jobs;
-    const serialized = JSON.stringify(result.jobs);
+    state.total = result.total;
+    const serialized = JSON.stringify([result.jobs, result.total]);
     if (serialized !== lastJobs) {
       lastJobs = serialized; renderLibrary();
       const job = state.jobs.find(item => item.id === state.selected);
       if (job) showJob(job);
-      else if (state.selected) { state.selected = null; clearPreview(); }
+      else if (state.selected && selected === state.selected) { state.selected = null; clearPreview(); }
     } else if (lastPollFailed) {
       // A transient polling error replaced the job message; restore it.
       const job = state.jobs.find(item => item.id === state.selected);
@@ -706,7 +874,7 @@ async function pollJobs() {
     }
     lastPollFailed = false;
   } catch (error) { lastPollFailed = true; if (state.user) $("#job-message").textContent = error.message; }
-  finally { if (state.user) pollTimer = setTimeout(pollJobs, document.hidden ? 10000 : 3000); }
+  finally { if (state.user && sequence === pollSequence) pollTimer = setTimeout(pollJobs, document.hidden ? 10000 : 3000); }
 }
 setInterval(updateClock, 1000);
 function renderKeys(preserveInputs = false) {
@@ -763,6 +931,7 @@ $("#clear-library").addEventListener("click", async event => {
     const result = await api("/api/library/clear", {method: "POST", body: JSON.stringify({keys: clearKeys})});
     state.keys = result.keys; state.jobs = []; state.selected = null; lastJobs = "";
     resetUploads(); clearPreview(); renderKeys(); renderLibrary();
+    pendingSubmission = null; loadStorage();
     $("#clear-keys").checked = false;
     toast(clearKeys ? "Library and saved API keys cleared." : "Library cleared. Saved API keys were kept.");
     await pollJobs();

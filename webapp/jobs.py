@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 import threading
 import time
 
@@ -59,7 +60,9 @@ class Worker:
         key = ""
         try:
             key = self.store.decrypt(job["secret"])
-            params = job["params"]
+            params = job["params"].copy()
+            if not remote and params.get("encrypted_url"):
+                params["video_url"] = self.store.decrypt(params.pop("encrypted_url"))
             if params.get("output") == "image":
                 paths = []
                 for upload_id in params["image_ids"]:
@@ -122,6 +125,7 @@ class Worker:
             self.store.update_job(job_id, state="interrupted", message="Paused when the server stopped")
         except (ProviderError, GrokAPIError, ImageInputError, OSError) as exc:
             message = str(exc).replace(key, "[redacted]") if key else str(exc)
+            message = re.sub(r"https?://\S+", "[provider URL]", message, flags=re.I)
             if not remote:
                 message += " No request ID was saved; check your provider before generating again."
                 self.store.update_job(job_id, state="interrupted", message=message[:600])

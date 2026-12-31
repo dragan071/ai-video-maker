@@ -79,7 +79,7 @@ def request_json(method: str, url: str, key: str = "", provider: str = "",
                 except (ValueError, AttributeError):
                     pass
                 detail = str(detail).replace(key, "[redacted]") if key else str(detail)
-                detail = re.sub(r"https?://\S+", "[provider URL]", detail)[:400]
+                detail = re.sub(r"https?://\S+", "[provider URL]", detail, flags=re.I)[:400]
                 raise ProviderError(f"{provider or 'Provider'} API error (HTTP {response.status_code}). {detail}")
             result = response.json()
             if not isinstance(result, dict):

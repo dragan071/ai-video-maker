@@ -231,8 +231,8 @@ class WebStudioTests(unittest.TestCase):
         self.add_key("google", "test-only")
         params = {"provider": "google", "model": "gemini-nano-banana-3", "mode": "text",
                   "prompt": "A lake", "resolution": "1K", "aspect_ratio": "1:1"}
-        saved, interrupted = [self.api("POST", "/api/images/jobs", json=params).json()["id"]
-                              for _ in range(2)]
+        saved, interrupted = [self.api("POST", "/api/images/jobs", json={**params, "prompt": prompt}).json()["id"]
+                              for prompt in ("A lake", "Another lake")]
         self.store.update_job(saved, state="downloading")
         self.store.update_job(interrupted, state="submitting")
         (self.store.root / "images" / (saved + ".png")).write_bytes(make_image())
@@ -480,10 +480,101 @@ class WebStudioTests(unittest.TestCase):
             self.assertEqual(list((self.store.root / "videos").glob("*.mp4")), [])
             self.assertEqual(self.api("POST", f"/api/jobs/{created['id']}/resume").status_code, 404)
 
+    def test_secrets_never_return_in_validation_or_job_views(self):
+        token = "private-test-token"
+        response = self.api("PUT", "/api/keys/grok", json={"key": token * 300})
+        self.assertEqual(response.status_code, 422)
+        self.assertNotIn(token, response.text)
+        self.add_key("grok")
+        url = "https://example.com/clip.mp4?signature=" + token
+        payload = dict(provider="grok", model="grok-imagine-video", mode="video", prompt="Test",
+                       task="edit", video_url=url, duration=4, resolution="720p", aspect_ratio="16:9")
+        response = self.api("POST", "/api/jobs", json=payload)
+        self.assertEqual(response.status_code, 202)
+        self.assertNotIn(token, response.text)
+        job_id = response.json()["id"]
+        for endpoint in ("/api/jobs", "/api/library", "/api/jobs/" + job_id):
+            self.assertNotIn(token, self.client.get(endpoint).text)
+        with self.store.db() as db:
+            self.assertNotIn(token, db.execute("SELECT params FROM jobs").fetchone()[0])
+        self.app.state.worker.process(self.store.claim())
+        self.assertEqual(self.providers.last_submit["params"]["video_url"], url)
+        self.store.update_job(job_id, message=f"Invalid URL: {url.upper()}")
+        self.assertNotIn(token, self.client.get("/api/library").text.lower())
+
+    def test_simultaneous_retries_and_deliberate_repeats(self):
+        self.add_key("google")
+        params = dict(provider="google", model="gemini-nano-banana-3", mode="text", prompt="Lake",
+                      resolution="1K", aspect_ratio="1:1", request_id="a" * 32)
+        def send(**changes):
+            return self.api("POST", "/api/images/jobs", json={**params, **changes})
+        with ThreadPoolExecutor(2) as pool:
+            results = list(pool.map(lambda _: send(), range(2)))
+        self.assertEqual([r.status_code for r in results], [202, 202])
+        self.assertEqual(results[0].json()["id"], results[1].json()["id"])
+        self.assertEqual(send(prompt="Changed").status_code, 400)
+        self.assertEqual(send(request_id="b" * 32).status_code, 409)
+        self.assertEqual(send(request_id="b" * 32, allow_repeat=True).status_code, 202)
+        self.assertEqual(len(self.store.list_jobs(self.user_id)), 2)
+
+    def test_all_library_pages_and_unicode_search(self):
+        with self.store.db() as db:
+            db.executemany("""INSERT INTO jobs(id,user_id,provider,params,secret,state,created,updated)
+                VALUES(?,?,'google',?,'','completed',?,?)""", [
+                (f"{i:032x}", self.user_id, json.dumps({"model":"sample","prompt": "Čamac" if not i else "Test",
+                 "output":"image" if not i else "video"}), i, i) for i in range(110)])
+        page = self.client.get("/api/library?page=5").json()
+        self.assertEqual((page["total"], page["pages"], len(page["jobs"])), (110, 5, 14))
+        matches = self.client.get("/api/library?q=čamac&media=image&status=completed").json()
+        self.assertEqual(matches["total"], 1)
+        selected = self.client.get("/api/jobs?selected=" + "0"*32).json()
+        self.assertIn("0"*32, [job["id"] for job in selected["jobs"]])
+
+    def test_image_bounds_and_combined_size(self):
+        self.add_key()
+        model = {"id": "limit/edit", "architecture": {"input_modalities": ["image", "text"]},
+                 "supported_parameters": {"input_references": {"min": 1, "max": 4, "min_edge": 256}}}
+        image = self.api("POST", "/api/uploads", content=make_image()).json()
+        params = dict(provider="openrouter", model="limit/edit", mode="image", prompt="Lake",
+                      resolution="default", aspect_ratio="default", image_ids=[image["id"]])
+        with patch("webapp.images.request_json", return_value={"data": [model]}):
+            response = self.api("POST", "/api/images/jobs", json=params)
+        self.assertEqual(response.status_code, 400)
+        self.assertIn("256", response.text)
+        self.add_key("google")
+        params.update(provider="google", model="gemini-nano-banana-3", resolution="1K",
+                      aspect_ratio="1:1", image_ids=[image["id"]]*2)
+        path = self.store.root / "uploads" / (image["id"]+".png")
+        with path.open("ab") as f:
+            f.truncate(17 * 1024 * 1024)
+        self.assertIn("32 MB", self.api("POST", "/api/images/jobs", json=params).text)
+
+    def test_storage_cleanup_preserves_linked_and_recent_uploads(self):
+        linked, unused, recent = [self.api("POST", "/api/uploads", content=make_image()).json() for _ in range(3)]
+        with patch("webapp.providers.request_json", return_value=catalog_payload()):
+            self.create_job(mode="image", image_id=linked["id"])
+        with self.store.db() as db:
+            db.execute("UPDATE uploads SET created=0 WHERE id!=?", (recent["id"],))
+        self.assertEqual(self.client.get("/api/storage").json()["unused"], 1)
+        self.assertEqual(self.api("POST", "/api/storage/cleanup").json()["removed"], 1)
+        for image in (linked, recent):
+            self.assertEqual(self.client.get(image["url"]).status_code, 200)
+        self.assertEqual(self.client.get(unused["url"]).status_code, 404)
+
+    def test_trim_creates_new_mp4_and_keeps_source(self):
+        source = self.api("POST", "/api/uploads/videos", content=WEBM).json()
+        endpoint = source["url"] + "/trim"
+        self.assertEqual(self.api("POST", endpoint, json={"start":2,"end":1}).status_code, 400)
+        response = self.api("POST", endpoint, json={"start":0,"end":0.16})
+        self.assertEqual(response.status_code, 201, response.text)
+        self.assertNotEqual(response.json()["id"], source["id"])
+        self.assertEqual(response.json()["mime"], "video/mp4")
+        self.assertEqual(self.client.get(source["url"]).content, WEBM)
+
     def test_active_job_limit(self):
         with patch("webapp.providers.request_json", return_value=catalog_payload()):
-            for _ in range(4):
-                self.create_job()
+            for i in range(4):
+                self.create_job(prompt=f"Active {i}")
             self.add_key()
             response = self.api("POST", "/api/jobs", json={
                 "provider": "openrouter", "model": "x-ai/grok-imagine-video-1.5-lite",
@@ -639,8 +730,8 @@ class WebStudioTests(unittest.TestCase):
         with patch("webapp.providers.request_json", return_value=catalog_payload()):
             job_id = self.create_job()["id"]
             self.store.update_job(job_id, state="interrupted", remote={"id": "saved"})
-            for _ in range(4):
-                self.create_job()
+            for i in range(4):
+                self.create_job(prompt=f"Queued {i}")
         self.store.recover()
         self.assertEqual(self.store.job(self.user_id, job_id)["state"], "interrupted")
         response = self.api("POST", f"/api/jobs/{job_id}/resume")

@@ -3,10 +3,35 @@
 import json
 import subprocess
 import threading
+import tempfile
 from pathlib import Path
 
 
 _slots = threading.BoundedSemaphore(2)
+
+
+def trim_video(path: Path, start: float, end: float, limit: int):
+    """Create a bounded MP4 excerpt without replacing the uploaded source."""
+    if not 0.1 <= end - start <= 300:
+        raise ValueError("Choose a clip between 0.1 and 300 seconds long.")
+    with tempfile.TemporaryDirectory(dir=path.parent) as folder:
+        output = Path(folder) / "clip.mp4"
+        demuxer = "matroska" if path.suffix == ".webm" else "mov"
+        command = ["ffmpeg", "-nostdin", "-v", "error", "-xerror", "-protocol_whitelist", "file",
+                   "-threads", "2", "-ss", str(start), "-f", demuxer, "-i", str(path),
+                   "-t", str(end - start), "-map", "0:V:0", "-map", "0:a:0?", "-map_metadata", "-1",
+                   "-map_chapters", "-1", "-vf", "pad=ceil(iw/2)*2:ceil(ih/2)*2",
+                   "-c:v", "libx264", "-threads", "2", "-preset", "veryfast", "-pix_fmt", "yuv420p",
+                   "-c:a", "aac", "-movflags", "+faststart", "-fs", str(limit + 1), str(output)]
+        try:
+            with _slots:
+                subprocess.run(command, check=True, timeout=120, stdout=subprocess.DEVNULL,
+                               stderr=subprocess.DEVNULL)
+            if output.stat().st_size > limit:
+                raise ValueError("The trimmed video exceeds 50 MB. Choose a shorter section.")
+            return output.read_bytes()
+        except (OSError, subprocess.SubprocessError):
+            raise ValueError("Could not trim this clip. Check the range and FFmpeg H.264 support.") from None
 
 
 def validate_grok_clip(path: Path, task: str):

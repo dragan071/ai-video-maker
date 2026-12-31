@@ -44,8 +44,11 @@ def router_models(data):
         formats = choices("output_format")
         if formats and not set(formats).intersection({"jpeg", "png", "webp"}):
             continue
-        models.append(image_model(item["id"], item.get("name") or item["id"], low, high,
-                                  choices("aspect_ratio"), [v for v in choices("resolution") if v != "8K"]))
+        model = image_model(item["id"], item.get("name") or item["id"], low, high,
+                            choices("aspect_ratio"), [v for v in choices("resolution") if v != "8K"])
+        model["input_limits"] = {name: refs[name] for name in ("min_edge", "max_edge", "max_pixels")
+                                 if type(refs.get(name)) is int and refs[name] > 0}
+        models.append(model)
     return sorted(models, key=lambda m: m["name"])
 
 
@@ -91,6 +94,7 @@ class ImageCatalog:
             raise ValueError("Check the number of input images for this model.")
         if params["resolution"] not in model["resolutions"] or params["aspect_ratio"] not in model["aspects"]:
             raise ValueError("Select a supported image resolution and aspect ratio.")
+        return model
 
 
 def generate_image(params, paths, key, origin):

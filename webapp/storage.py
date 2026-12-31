@@ -6,6 +6,7 @@ import hashlib
 import hmac
 import json
 import os
+import re
 import secrets
 import sqlite3
 import time
@@ -79,7 +80,14 @@ class Store:
                 CREATE INDEX IF NOT EXISTS jobs_owner ON jobs(user_id, created);
                 CREATE TABLE IF NOT EXISTS pending_deletions (path TEXT PRIMARY KEY);
                 CREATE TABLE IF NOT EXISTS deferred_resumes (id TEXT PRIMARY KEY);
+                CREATE UNIQUE INDEX IF NOT EXISTS jobs_request ON jobs(user_id,json_extract(params,'$.request_id'))
+                    WHERE json_extract(params,'$.request_id') IS NOT NULL;
             """)
+            for row in db.execute("""SELECT id,params FROM jobs
+                    WHERE json_extract(params,'$.video_url') IS NOT NULL""").fetchall():
+                params = json.loads(row["params"])
+                params["encrypted_url"] = self.encrypt(params.pop("video_url"))
+                db.execute("UPDATE jobs SET params=? WHERE id=?", (json.dumps(params), row["id"]))
         self.path.chmod(0o600)
 
     @contextmanager
@@ -207,8 +215,27 @@ class Store:
     def create_job(self, user_id: str, params: dict) -> str:
         job_id = uuid.uuid4().hex
         now = time.time()
+        params = params.copy()
+        repeat = params.pop("allow_repeat", False)
+        request_id = params.pop("request_id", None)
+        fingerprint = hashlib.sha256(json.dumps(params, sort_keys=True).encode()).hexdigest()
         with self.db() as db:
             db.execute("BEGIN IMMEDIATE")
+            if request_id:
+                previous = db.execute("""SELECT id,params FROM jobs WHERE user_id=?
+                    AND json_extract(params,'$.request_id')=?""", (user_id, request_id)).fetchone()
+                if previous:
+                    if json.loads(previous["params"]).get("fingerprint") != fingerprint:
+                        raise ValueError("This request ID belongs to another job.")
+                    return previous["id"]
+                params["request_id"] = request_id
+            if not repeat and db.execute("""SELECT 1 FROM jobs WHERE user_id=? AND created>=?
+                    AND json_extract(params,'$.fingerprint')=? LIMIT 1""",
+                    (user_id, now - 30, fingerprint)).fetchone():
+                raise DuplicateJob("An identical job was submitted in the last 30 seconds.")
+            params["fingerprint"] = fingerprint
+            if params.get("video_url"):
+                params["encrypted_url"] = self.encrypt(params.pop("video_url"))
             self._check_capacity(db, user_id)
             for upload_id in self._upload_ids(params):
                 upload = db.execute("SELECT filename,mime FROM uploads WHERE user_id=? AND id=?",
@@ -246,8 +273,66 @@ class Store:
     def list_jobs(self, user_id: str):
         with self.db() as db:
             return [self.decode_job(row) for row in db.execute(
-                "SELECT * FROM jobs WHERE user_id=? ORDER BY created DESC LIMIT 100",
+                "SELECT * FROM jobs WHERE user_id=? ORDER BY state IN ('queued','submitting','running','downloading') DESC, created DESC LIMIT 100",
                 (user_id,))]
+
+    def library_page(self, user_id, page, query, media, status):
+        filters = ["user_id=?"]
+        args = [user_id]
+        if media != "all":
+            filters.append("coalesce(json_extract(params,'$.output'),'video')=?")
+            args.append(media)
+        if status == "active":
+            filters.append("state IN (?,?,?,?)")
+            args.extend(ACTIVE)
+        elif status == "failed":
+            filters.append("state IN ('failed','interrupted')")
+        elif status == "completed":
+            filters.append("state='completed'")
+        if query:
+            filters.append("instr(casefold(json_extract(params,'$.prompt')||' '||json_extract(params,'$.model')),?)>0")
+            args.append(query.casefold())
+        where = " AND ".join(filters)
+        with self.db() as db:
+            db.create_function("casefold", 1, str.casefold)
+            db.execute("BEGIN")
+            total = db.execute("SELECT count(*) FROM jobs WHERE " + where, args).fetchone()[0]
+            pages = max(1, (total + 23) // 24)
+            page = min(page, pages)
+            rows = db.execute("SELECT * FROM jobs WHERE " + where +
+                              " ORDER BY created DESC,id DESC LIMIT 24 OFFSET ?", (*args, 24 * (page - 1)))
+            return {"jobs": [self.public_job(self.decode_job(row)) for row in rows],
+                    "page": page, "pages": pages, "total": total}
+
+    def storage_usage(self, user_id, cleanup=False):
+        paths = set()
+        removed = []
+        with self.db() as db:
+            db.execute("BEGIN IMMEDIATE" if cleanup else "BEGIN")
+            referenced = set()
+            for row in db.execute("SELECT params FROM jobs WHERE user_id=?", (user_id,)):
+                referenced.update(self._upload_ids(json.loads(row["params"])))
+            cutoff = time.time() - 86400
+            for row in db.execute("SELECT id,filename FROM uploads WHERE user_id=? AND created<?",
+                                  (user_id, cutoff)).fetchall():
+                if row["id"] not in referenced:
+                    paths.add(self.root / "uploads" / row["filename"])
+                    if cleanup:
+                        db.execute("DELETE FROM uploads WHERE user_id=? AND id=?", (user_id, row["id"]))
+                        removed.append(row["id"])
+            if cleanup:
+                self._schedule_deletions(db, paths)
+        if cleanup:
+            self._finish_deletions()
+            return {"removed": len(removed), "removed_uploads": removed}
+        def size(path):
+            try:
+                return path.stat().st_size
+            except FileNotFoundError:
+                return 0
+        return {"unused": len(paths), "unused_bytes": sum(map(size, paths)),
+                "bytes": sum(size(path) for folder in ("images", "videos", "uploads")
+                             for path in (self.root / folder).iterdir() if path.is_file())}
 
     def update_job(self, job_id: str, **fields):
         allowed = {"state", "message", "remote", "filename", "progress", "cost", "secret"}
@@ -431,9 +516,16 @@ class Store:
     def public_job(job: dict) -> dict:
         remote = job["remote"] or {}
         image = job["params"].get("output") == "image"
-        return {**{k: job[k] for k in (
-            "id", "provider", "params", "state", "message", "created", "updated", "progress", "cost"
-        )}, "has_video": bool(job["filename"]) and not image,
+        params = {k: v for k, v in job["params"].items()
+                  if k not in ("video_url", "encrypted_url", "request_id", "fingerprint")}
+        return {"params": params, **{k: job[k] for k in (
+            "id", "provider", "state", "created", "updated", "progress", "cost"
+        )}, "message": re.sub(r"https?://\S+", "[provider URL]", job["message"], flags=re.I),
+            "has_video": bool(job["filename"]) and not image,
             "has_image": bool(job["filename"]) and image,
             "can_resume": bool(remote) and not remote.get("terminal", False)
-                          and job["state"] in ("failed", "interrupted")}
+                           and job["state"] in ("failed", "interrupted")}
+
+
+class DuplicateJob(ValueError):
+    pass

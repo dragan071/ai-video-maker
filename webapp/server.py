@@ -14,7 +14,8 @@ from pathlib import Path
 from typing import Annotated, Literal
 from urllib.parse import urlsplit
 
-from fastapi import Depends, FastAPI, HTTPException, Request
+from fastapi import Depends, FastAPI, HTTPException, Request, Query
+from fastapi.exceptions import RequestValidationError
 from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 from PIL import Image, ImageOps, UnidentifiedImageError
@@ -24,9 +25,9 @@ from starlette.middleware.trustedhost import TrustedHostMiddleware
 
 from webapp.jobs import Worker
 from webapp.images import ImageCatalog
-from webapp.media import is_webm, validate_grok_clip, validate_video
+from webapp.media import is_webm, trim_video, validate_grok_clip, validate_video
 from webapp.providers import Catalog, ProviderError, Providers
-from webapp.storage import Store
+from webapp.storage import DuplicateJob, Store
 
 
 STATIC = Path(__file__).parent / "static"
@@ -57,7 +58,17 @@ class KeyChange(Body):
     key: str = Field(max_length=4096)
 
 
-class Generation(Body):
+class Submission(Body):
+    request_id: UploadId | None = None
+    allow_repeat: bool = Field(default=False, strict=True)
+
+
+class Trim(Body):
+    start: float = Field(ge=0, allow_inf_nan=False)
+    end: float = Field(gt=0, allow_inf_nan=False)
+
+
+class Generation(Submission):
     provider: Provider
     model: str = Field(min_length=1, max_length=150)
     mode: Literal["text", "image", "references", "video"]
@@ -77,7 +88,7 @@ class ClearLibrary(Body):
     keys: bool = False
 
 
-class ImageGeneration(Body):
+class ImageGeneration(Submission):
     provider: Provider
     model: str = Field(min_length=1, max_length=150)
     mode: Literal["text", "image"]
@@ -244,6 +255,15 @@ def create_app(data_dir: Path | None = None, *, start_worker: bool = True,
                 request._body = bytes(chunks)
         return secure_headers(await call_next(request), path)
 
+    @app.exception_handler(RequestValidationError)
+    async def invalid_body(_request, exc):
+        # Pydantic's default error includes the original input, including credentials.
+        return JSONResponse({"detail": "Invalid request. Check the fields and limits."}, status_code=422)
+
+    @app.exception_handler(DuplicateJob)
+    async def duplicate(_request, exc):
+        return JSONResponse({"detail": str(exc)}, status_code=409)
+
     @app.exception_handler(ValueError)
     async def invalid(_request, exc):
         return JSONResponse({"detail": str(exc)}, status_code=400)
@@ -287,6 +307,29 @@ def create_app(data_dir: Path | None = None, *, start_worker: bool = True,
     def image_models(provider: Provider, refresh: bool = False, user=Depends(current_user)):
         return image_catalog.get(provider, refresh)
 
+    def check_images(user_id, ids, model):
+        total = 0
+        limits = model.get("input_limits", {})
+        for index, image_id in enumerate(ids, 1):
+            upload = store.upload(user_id, image_id)
+            if not upload or upload["mime"] != "image/png":
+                raise ValueError("Upload the source images again.")
+            path = store.root / "uploads" / upload["filename"]
+            try:
+                total += path.stat().st_size
+                with Image.open(path) as image:
+                    width, height = image.size
+            except OSError:
+                raise ValueError("Upload the source images again.") from None
+            if min(width, height) < limits.get("min_edge", 0):
+                raise ValueError(f"Image {index}: both sides must be at least {limits['min_edge']} pixels.")
+            if "max_edge" in limits and max(width, height) > limits["max_edge"]:
+                raise ValueError(f"Image {index}: neither side can exceed {limits['max_edge']} pixels.")
+            if "max_pixels" in limits and width * height > limits["max_pixels"]:
+                raise ValueError(f"Image {index}: maximum {limits['max_pixels']:,} pixels.")
+        if total > 32 * 1024 * 1024:
+            raise ValueError("Combined image inputs exceed 32 MB after conversion. Resize or remove an image.")
+
     @app.post("/api/images/jobs", status_code=202)
     def create_image(body: ImageGeneration, user=Depends(current_user)):
         params = body.model_dump()
@@ -294,7 +337,8 @@ def create_app(data_dir: Path | None = None, *, start_worker: bool = True,
         params["prompt"] = body.prompt.strip()
         if not params["prompt"]:
             raise ValueError("Describe the image or edit.")
-        image_catalog.validate(params)
+        model = image_catalog.validate(params)
+        check_images(user["id"], params["image_ids"], model)
         job_id = store.create_job(user["id"], params)
         worker.wakeup.set()
         return store.public_job(store.job(user["id"], job_id))
@@ -323,6 +367,14 @@ def create_app(data_dir: Path | None = None, *, start_worker: bool = True,
         if not upload:
             raise HTTPException(404, "Image not found.")
         return FileResponse(store.root / "uploads" / upload["filename"], media_type=upload["mime"])
+
+    @app.post("/api/uploads/{video_id}/trim", status_code=201)
+    def trim(video_id: UploadId, body: Trim, user=Depends(current_user)):
+        upload = store.upload(user["id"], video_id)
+        if not upload or not upload["mime"].startswith("video/"):
+            raise ValueError("Upload a video first.")
+        clip = trim_video(store.root / "uploads" / upload["filename"], body.start, body.end, MAX_VIDEO)
+        return save_video(store, user["id"], clip)
 
     @app.post("/api/jobs", status_code=202)
     def generate(body: Generation, user=Depends(current_user)):
@@ -355,10 +407,7 @@ def create_app(data_dir: Path | None = None, *, start_worker: bool = True,
         elif mode == "references":
             if not params["image_ids"]:
                 raise ValueError("Upload between 1 and 4 reference images.")
-            for upload_id in params["image_ids"]:
-                upload = store.upload(user["id"], upload_id)
-                if not upload or not upload["mime"].startswith("image/"):
-                    raise ValueError("Upload reference images first.")
+            check_images(user["id"], params["image_ids"], model)
         elif mode == "video":
             if params["video_id"] and params["video_url"]:
                 raise ValueError("Choose either an uploaded video or a public video URL.")
@@ -381,9 +430,30 @@ def create_app(data_dir: Path | None = None, *, start_worker: bool = True,
         keys = store.clear_library(user["id"], clear_keys=body.keys)
         return {"ok": True, "keys": keys}
 
+    @app.get("/api/storage")
+    def usage(user=Depends(current_user)):
+        return store.storage_usage(user["id"])
+
+    @app.post("/api/storage/cleanup")
+    def cleanup(user=Depends(current_user)):
+        return store.storage_usage(user["id"], cleanup=True)
+
+    @app.get("/api/library")
+    def library(page: int = Query(1, ge=1), q: str = Query("", max_length=500),
+                media: Literal["all", "video", "image"] = "all",
+                status: Literal["all", "completed", "active", "failed"] = "all", user=Depends(current_user)):
+        return store.library_page(user["id"], page, q.strip(), media, status)
+
     @app.get("/api/jobs")
-    def jobs(user=Depends(current_user)):
-        return {"jobs": [store.public_job(j) for j in store.list_jobs(user["id"])],
+    def jobs(selected: UploadId | None = None, user=Depends(current_user)):
+        items = store.list_jobs(user["id"])
+        if selected and not any(job["id"] == selected for job in items):
+            job = store.job(user["id"], selected)
+            if job:
+                items.append(job)
+        with store.db() as db:
+            total = db.execute("SELECT count(*) FROM jobs WHERE user_id=?", (user["id"],)).fetchone()[0]
+        return {"jobs": [store.public_job(j) for j in items], "total": total,
                 "keys": store.key_status(user["id"])}
 
     @app.get("/api/jobs/{job_id}")
