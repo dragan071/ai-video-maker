@@ -14,6 +14,7 @@ from contextlib import contextmanager
 from pathlib import Path
 
 from cryptography.fernet import Fernet
+from PIL import Image
 from webapp.media import validate_video
 
 
@@ -37,7 +38,7 @@ class Store:
         self.root = Path(root).resolve()
         self.root.mkdir(parents=True, exist_ok=True, mode=0o700)
         self.root.chmod(0o700)
-        for name in ("uploads", "videos"):
+        for name in ("uploads", "videos", "images"):
             (self.root / name).mkdir(exist_ok=True, mode=0o700)
         key_path = self.root / "secret.key"
         if not key_path.exists():
@@ -267,21 +268,26 @@ class Store:
         # A crashed submission may already have been billed: never resubmit it.
         self._finish_deletions()
         with self.db() as db:
-            candidates = db.execute("""SELECT id FROM jobs WHERE filename IS NULL
+            candidates = db.execute("""SELECT id,params FROM jobs WHERE filename IS NULL
                 AND state IN ('downloading','interrupted','failed')""").fetchall()
         # Older releases only verified the header. Decode outside the write lock.
         for row in candidates:
-            filename = row["id"] + ".mp4"
-            path = self.root / "videos" / filename
+            is_image = json.loads(row["params"]).get("output") == "image"
+            filename = row["id"] + (".png" if is_image else ".mp4")
+            path = self.root / ("images" if is_image else "videos") / filename
             if not path.is_file():
                 continue
             try:
-                validate_video(path)
-            except ValueError:
+                if is_image:
+                    with Image.open(path) as source:
+                        source.verify()
+                else:
+                    validate_video(path)
+            except (ValueError, OSError, SyntaxError):
                 continue
             with self.db() as db:
                 db.execute("""UPDATE jobs SET state='completed', filename=?, progress=100,
-                    message='Ready to watch', secret='', updated=? WHERE id=? AND filename IS NULL
+                    message='Ready to view', secret='', updated=? WHERE id=? AND filename IS NULL
                     AND state IN ('downloading','interrupted','failed')""",
                            (filename, time.time(), row["id"]))
         with self.db() as db:
@@ -347,9 +353,11 @@ class Store:
             ids.update(value for value in values if isinstance(value, str) and value)
         return ids
 
-    def _video_paths(self, row):
-        folder = self.root / "videos"
-        paths = {folder / f"{row['id']}.mp4", folder / f"{row['id']}.mp4.part"}
+    def _output_paths(self, row):
+        is_image = json.loads(row["params"]).get("output") == "image"
+        folder = self.root / ("images" if is_image else "videos")
+        name = row["id"] + (".png" if is_image else ".mp4")
+        paths = {folder / name, folder / (name + ".part")}
         if row["filename"]:
             paths.add(folder / row["filename"])
         return paths
@@ -364,7 +372,7 @@ class Store:
         done = []
         for row in pending:
             path = self.root / row["path"]
-            if path.parent not in (self.root / "uploads", self.root / "videos"):
+            if path.parent not in (self.root / "uploads", self.root / "videos", self.root / "images"):
                 continue
             try:
                 path.unlink(missing_ok=True)
@@ -387,7 +395,7 @@ class Store:
             db.execute("DELETE FROM jobs WHERE id=?", (job_id,))
             remaining = db.execute("SELECT params FROM jobs WHERE user_id=?",
                                    (user_id,)).fetchall()
-            paths = self._video_paths(row)
+            paths = self._output_paths(row)
             unused = self._upload_ids(json.loads(row["params"]))
             for other in remaining:
                 unused -= self._upload_ids(json.loads(other["params"]))
@@ -398,6 +406,7 @@ class Store:
                     paths.add(self.root / "uploads" / upload["filename"])
             self._schedule_deletions(db, paths)
         self._finish_deletions()
+        return sorted(unused)
 
     def clear_library(self, user_id: str, clear_keys: bool = False) -> dict:
         with self.db() as db:
@@ -408,8 +417,8 @@ class Store:
             if active:
                 raise ValueError("Wait for active jobs to finish before clearing the library.")
             paths = set()
-            for row in db.execute("DELETE FROM jobs WHERE user_id=? RETURNING id,filename", (user_id,)):
-                paths.update(self._video_paths(row))
+            for row in db.execute("DELETE FROM jobs WHERE user_id=? RETURNING id,filename,params", (user_id,)):
+                paths.update(self._output_paths(row))
             for row in db.execute("DELETE FROM uploads WHERE user_id=? RETURNING filename", (user_id,)):
                 paths.add(self.root / "uploads" / row["filename"])
             if clear_keys:
@@ -421,8 +430,10 @@ class Store:
     @staticmethod
     def public_job(job: dict) -> dict:
         remote = job["remote"] or {}
+        image = job["params"].get("output") == "image"
         return {**{k: job[k] for k in (
             "id", "provider", "params", "state", "message", "created", "updated", "progress", "cost"
-        )}, "has_video": bool(job["filename"]),
+        )}, "has_video": bool(job["filename"]) and not image,
+            "has_image": bool(job["filename"]) and image,
             "can_resume": bool(remote) and not remote.get("terminal", False)
                           and job["state"] in ("failed", "interrupted")}

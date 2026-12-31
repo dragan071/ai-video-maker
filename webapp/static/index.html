@@ -35,18 +35,23 @@
           <div class="workspace">
             <form id="create-form" class="panel composer">
               <div class="panel-heading"><span class="eyebrow">01 / COMPOSE</span><span class="subtle">Make something yours</span></div>
+              <div class="output-switch" role="group" aria-label="Create">
+                <button type="button" data-output="video" aria-pressed="true">Video</button>
+                <button type="button" data-output="image" aria-pressed="false">Image</button>
+              </div>
               <div class="segmented" role="group" aria-label="Generation mode">
                 <button type="button" data-mode="text" class="selected" aria-pressed="true">Text → video</button>
                 <button type="button" data-mode="image" aria-pressed="false">Images → video</button>
                 <button type="button" data-mode="video" aria-pressed="false">Video → video</button>
               </div>
               <div id="images-section" class="drop-section" hidden>
-                <label class="upload-zone" id="images-zone" for="images-file"><span class="upload-symbol" aria-hidden="true">＋</span><strong>Choose or drop images</strong><span>PNG, JPEG or WebP · up to 20 MB each</span><input id="images-file" type="file" accept="image/png,image/jpeg,image/webp" multiple></label>
+                <label class="upload-zone" id="images-zone" for="images-file"><span class="upload-symbol" aria-hidden="true">＋</span><strong>Choose, drop or paste images</strong><span>PNG, JPEG or WebP · up to 20 MB each</span><input id="images-file" type="file" accept="image/png,image/jpeg,image/webp" multiple></label>
                 <div id="images-preview" class="reference-list" hidden></div>
                 <label class="check-row" id="reference-choice" hidden><input type="checkbox" id="as-reference"> Use as a reference instead of the first frame</label>
                 <p id="images-hint" class="field-hint" role="status"></p>
               </div>
               <div id="video-section" hidden>
+                <button type="button" class="secondary full" id="local-video" hidden>Use a local video with Gemini Omni</button>
                 <div id="video-upload-block">
                   <label class="upload-zone" id="video-zone" for="video-file"><span class="upload-symbol" aria-hidden="true">＋</span><strong>Choose a source video</strong><span>MP4 or WebM · up to 50 MB</span><input id="video-file" type="file" accept="video/mp4,video/webm"></label>
                   <div id="video-preview" class="upload-preview" hidden><video id="video-source-preview" controls muted playsinline preload="metadata"></video><div><strong id="video-name"></strong><small id="video-details"></small><button type="button" class="text-button" id="remove-video">Remove video</button></div></div>
@@ -74,24 +79,25 @@
               <div class="audio-row"><label for="audio">Audio</label><select id="audio"><option value="auto">Automatic</option><option value="on">On</option><option value="off">Off</option></select></div>
               <div class="generate-footer"><p>Uses your selected provider's credit.</p><button type="submit" id="generate" class="primary" disabled>Generate video <span aria-hidden="true">→</span></button></div>
             </form>
-            <section class="panel output-panel" aria-label="Video preview">
+            <section class="panel output-panel" aria-label="Preview">
               <div class="panel-heading"><span class="eyebrow">02 / PREVIEW</span><span id="preview-badge" class="badge">READY WHEN YOU ARE</span></div>
               <div id="preview-stage" class="preview-stage">
                 <div id="preview-empty" class="preview-empty"><div class="frame-mark" aria-hidden="true"><span>▶</span></div><h2>Your next scene<br>starts here.</h2><p>Your generated video will appear<br>right here, ready to play.</p></div>
                 <video id="result-video" controls playsinline preload="metadata" hidden></video>
+                <img id="result-image" alt="Generated image" hidden>
               </div>
               <div id="job-info" class="job-info" hidden><h3 id="job-title"></h3><p id="job-message" role="status"></p><progress id="job-progress" max="100" aria-label="Generation progress"></progress><div class="job-meta"><span id="job-time"></span><span id="job-cost"></span></div><div id="job-actions" class="action-row"></div></div>
               <div id="preview-tip" class="preview-tip"><span class="tip-number">A SMALL TIP</span><p>Start with a short clip to explore a look.<br>Give the camera one clear direction.</p></div>
               <div class="output-bottom"><span class="dot"></span><span>Keep the server on. You can close this tab.</span></div>
             </section>
           </div>
-          <div class="section-heading"><h2>Recent creations</h2><a href="#library">View library →</a></div>
+          <div class="section-heading" id="queue-heading" hidden><h2>In progress</h2><a href="#library">View library →</a></div>
           <div id="recent-jobs" class="recent-grid"></div>
         </section>
 
         <section id="page-library" class="page" hidden>
-          <div class="page-heading"><div><p class="eyebrow">YOUR CREATIVE ARCHIVE</p><h1>A space for every scene.</h1><p class="muted">Your latest 100 jobs, with previews and downloads.</p></div><a class="primary button-link" href="#create">＋ Create a video</a></div>
-          <div class="library-toolbar"><label class="search-label"><span class="sr-only">Search your videos</span><input id="library-search" type="search" placeholder="Search prompts or models…"></label><select id="library-filter" aria-label="Filter by status"><option value="all">All jobs</option><option value="completed">Completed</option><option value="active">In progress</option><option value="failed">Needs attention</option></select></div>
+          <div class="page-heading"><div><p class="eyebrow">YOUR CREATIVE ARCHIVE</p><h1>A space for every scene.</h1><p class="muted">Your latest 100 jobs, with previews and downloads.</p></div><a class="primary button-link" href="#create">＋ Create</a></div>
+          <div class="library-toolbar"><label class="search-label"><span class="sr-only">Search your library</span><input id="library-search" type="search" placeholder="Search prompts or models…"></label><select id="library-type" aria-label="Filter by media"><option value="all">All media</option><option value="video">Videos</option><option value="image">Images</option></select><select id="library-filter" aria-label="Filter by status"><option value="all">All jobs</option><option value="completed">Completed</option><option value="active">In progress</option><option value="failed">Needs attention</option></select></div>
           <div id="library-jobs" class="library-grid"></div>
         </section>
 
@@ -100,7 +106,7 @@
           <p id="key-transport-warning" class="notice" hidden>This LAN connection uses unencrypted HTTP. Enter keys on the server computer using localhost, or use a trusted HTTPS connection.</p>
           <div class="settings-grid">
             <section class="panel settings-panel"><div class="panel-heading"><h2>Provider connections</h2><span class="badge">SHARED WORKSPACE</span></div><p class="muted">Keys are encrypted on this server and are never returned to the browser after saving. Anyone with LAN access to this studio can generate with them.</p><div id="key-forms"></div><p class="field-hint">Google URI delivery stores the generated result with Google until it expires. Your studio also saves a local copy.</p></section>
-            <section class="panel settings-panel"><h2>Local by design</h2><p class="muted">This edition has no login. Devices on your trusted local network share one workspace, its API credit and its library.</p><hr><h3>Keep your creations</h3><p class="muted">Videos stay on the computer running this studio. Use Download to save a copy to this device.</p><p class="muted">Keep the server running while a job is in progress. Closing the browser tab does not stop generation.</p><button id="refresh-models" class="text-button">Refresh OpenRouter models ↻</button><hr><h3>Clear workspace data</h3><p class="muted">Delete all jobs, generated videos, uploaded images and uploaded videos from this server. This cannot be undone.</p><label class="check-row"><input id="clear-keys" type="checkbox"> Also remove saved API keys</label><button id="clear-library" class="secondary" type="button">Clear library</button></section>
+            <section class="panel settings-panel"><h2>Local by design</h2><p class="muted">This edition has no login. Devices on your trusted local network share one workspace, its API credit and its library.</p><hr><h3>Keep your creations</h3><p class="muted">Images and videos stay on the computer running this studio. Download a copy to keep it on this device.</p><p class="muted">Keep the server running while a job is in progress. Closing the browser tab does not stop generation.</p><button id="refresh-models" class="text-button">Refresh OpenRouter models ↻</button><hr><h3>Clear workspace data</h3><p class="muted">Delete all jobs, generated images and videos, and uploads from this server. This cannot be undone.</p><label class="check-row"><input id="clear-keys" type="checkbox"> Also remove saved API keys</label><button id="clear-library" class="secondary" type="button">Clear library</button></section>
           </div>
         </section>
       </main>

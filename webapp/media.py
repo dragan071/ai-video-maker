@@ -1,11 +1,33 @@
 """Validate local video files before accepting uploads or publishing downloads."""
 
+import json
 import subprocess
 import threading
 from pathlib import Path
 
 
 _slots = threading.BoundedSemaphore(2)
+
+
+def validate_grok_clip(path: Path, task: str):
+    if path.suffix != ".mp4":
+        raise ValueError("Direct Grok video editing requires an MP4 file.")
+    try:
+        result = subprocess.check_output([
+            "ffprobe", "-v", "error", "-protocol_whitelist", "file", "-f", "mov",
+            "-select_streams", "V:0", "-show_entries", "format=duration:stream=codec_name",
+            "-of", "json", str(path)], stderr=subprocess.DEVNULL, timeout=15)
+        info = json.loads(result)
+        duration = float(info["format"]["duration"])
+        codec = info["streams"][0]["codec_name"]
+    except (subprocess.SubprocessError, OSError, ValueError, KeyError, IndexError, TypeError):
+        raise ValueError("Cannot check this MP4. Verify the file and ffprobe installation.") from None
+    if codec not in ("h264", "hevc", "av1"):
+        raise ValueError("Use an MP4 encoded with H.264, H.265 or AV1.")
+    if task == "edit" and not 0 < duration <= 8.7:
+        raise ValueError("Grok Edit accepts a source clip up to 8.7 seconds.")
+    if task == "extend" and not 2 <= duration <= 15:
+        raise ValueError("Grok Extend accepts a source clip between 2 and 15 seconds.")
 
 
 def is_webm(data: bytes) -> bool:

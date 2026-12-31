@@ -1,6 +1,6 @@
 # AI Video Maker
 
-Create videos with the **OpenRouter**, **xAI / Grok Imagine** or **Google Gemini Omni Flash** API. Type a prompt, pick your own images, or use a reference video, and the app waits for the result and saves the MP4.
+Generate and edit images and videos with **OpenRouter**, **xAI / Grok Imagine** or **Google Gemini**. The studio saves results locally as PNG or MP4.
 
 This repository contains one interface: a responsive **local web studio** for your computer and phone on the same local network.
 
@@ -10,21 +10,22 @@ This repository contains one interface: a responsive **local web studio** for yo
 - responsive layout for desktop and phone browsers
 - **OpenRouter**, **xAI / Grok** (direct) and **Google / Gemini** (direct)
 - **text → video** and **image → video**
+- **Generate** and **Edit image** with image upload, drag-and-drop, clipboard paste, and PNG/JPEG/WebP downloads
 - **reference images** (up to four images as visual guidance) through OpenRouter
-- **video → video** through OpenRouter: generate from a reference clip, edit a clip, or extend a clip
+- **video → video** through OpenRouter, plus direct Grok editing and extension of local MP4 clips
 - provider API keys saved from Settings and encrypted at rest
 - uploads, jobs, previews and downloads stored on the server
 - jobs continue while the server runs; closing the browser tab does not stop generation
 - up to four active jobs in the shared workspace
 - restart recovery resumes requests that already have a saved provider ID
-- **Clear library** in Settings removes jobs, videos and uploads, optionally including saved keys
+- **Clear library** in Settings removes jobs, generated images and videos, and uploads, optionally including saved keys
 - MP4 validation before a video is offered for playback or download
 
 > **No-login shared workspace:** this edition has no accounts. Anyone who can open the studio on your LAN shares the same API keys, credit and video library. Use it only on a trusted network. Add a firewall rule only for the network you trust.
 
 ## Install and run
 
-You need Python 3.10 or newer with SQLite 3.35+ and JSON support, and `ffmpeg` on the server's PATH. FFmpeg decodes video tracks locally to check uploads and downloads before use. The web stack uses FastAPI, Uvicorn, httpx, cryptography and Pillow in a project virtual environment.
+You need Python 3.10 or newer with SQLite 3.35+ and JSON support, and `ffmpeg` and `ffprobe` on the server's PATH. FFmpeg decodes video tracks locally to check uploads and downloads before use. The web stack uses FastAPI, Uvicorn, httpx, cryptography and Pillow in a project virtual environment.
 
 ```bash
 cd ai-video-maker
@@ -77,14 +78,17 @@ sudo firewall-cmd --reload
    - **OpenRouter:** [openrouter.ai/settings/keys](https://openrouter.ai/settings/keys)
    - **xAI / Grok:** [console.x.ai](https://console.x.ai/)
    - **Google / Gemini:** [Google AI Studio](https://aistudio.google.com/apikey)
-2. Go to **Create** and choose a mode:
+2. Open **Create**. It starts with an empty preview. Completed work is available in **Library**, with separate image and video filters. Choose **Image** or **Video**:
+   - **Image → Generate**: describe one image. Pick an image model, aspect ratio and resolution. The OpenRouter catalog is loaded from `/api/v1/images/models`. The direct options are Gemini and Grok Imagine Image 2.0.
+   - **Image → Edit image**: choose, drop or paste images and describe the change. Use up to four inputs on compatible OpenRouter and Google models, or one with direct Grok. You can also choose **Edit image** on an image in Library. Edits create a separate result. If a saved PNG exceeds the 20 MB input limit, the studio resizes only the edit copy and reports its dimensions. There is no brush or mask editor.
+   - **Clipboard**: copy an image and use Ctrl+V or Cmd+V in Create. Image mode opens editing; Video mode opens image animation. Pasting plain text still works. The **Copy image** button requires a browser with clipboard support on localhost or HTTPS. On LAN HTTP, use the browser's image context menu or download the PNG.
    - **Text → video**: write a prompt.
    - **Images → video**: choose or drop one image for the first frame. On supported OpenRouter models, you can use it as a reference instead. Adding more images (up to four total) automatically uses all of them as references for character, style or composition. Dropping images on the text form also opens this tab. PNG, JPEG and WebP files up to 20 MB each are accepted; uploads are re-encoded to PNG and metadata such as EXIF/GPS is removed.
-   - **Video → video**: upload a clip or paste a public HTTPS video URL, then choose **Generate / reference**, **Edit video** or **Extend video** depending on the model. Local uploads accept MP4 or WebM up to 50 MB. Because OpenRouter accepts base64 video data URLs only for Gemini Omni models, local video upload is offered for those models; other video-capable OpenRouter models need a publicly accessible HTTPS video URL.
-3. Choose the provider, model, duration, resolution, aspect ratio and audio option. Choices follow the selected model's capabilities. **Reference images** and **Video → video** are currently OpenRouter only; direct xAI/Grok and Google/Gemini remain text and single-image modes. OpenRouter model capabilities are loaded from OpenRouter and cached; **Refresh OpenRouter models** in Settings updates the catalog.
-4. Press **Generate video**. You can close the tab or lock your phone; the server keeps working while it is running.
-5. Watch or download the result in **Create** or **Library**. Use **Resume** when a failed request still has a recoverable provider job.
-6. Use **Clear library** in Settings to delete all jobs, generated videos and uploads. Tick **Also remove saved API keys** if you also want to disconnect every provider; this cannot be undone.
+   - **Video → video**: OpenRouter Gemini Omni accepts local MP4 or WebM files up to 50 MB for supported reference, edit and extension tasks. Other OpenRouter models need a public HTTPS URL. Direct Grok accepts MP4 (H.264, H.265 or AV1) up to 50 MB: **Edit** takes up to 8.7 seconds of source footage; **Extend** takes 2–15 seconds of source and adds 2–10 seconds. Local clips are sent inline to the selected provider without a public file host.
+3. Choose the provider and model. The available controls follow the operation and model. **Refresh OpenRouter models** in Settings updates both catalogs.
+4. Submit the job. You can close the tab or lock your phone; the server keeps working while it is running. All operations share the four-active-job limit.
+5. View or download the result in **Create** or **Library**. Images are saved as PNG (up to 25 megapixels), with JPEG and WebP export. Use **Resume** when a failed video request has a recoverable provider job. Image requests return inline results without resumable IDs. If the server stops mid-request, check provider billing before trying again.
+6. Use **Clear library** in Settings to delete all jobs, generated images and videos, and uploads. Tick **Also remove saved API keys** if you also want to disconnect every provider; this cannot be undone.
 
 Google URI delivery keeps the generated file on Google until it expires; the studio downloads and saves a local copy as soon as it is ready. OpenRouter and xAI download URLs are temporary, which is why the studio saves a local MP4 promptly. The background worker processes one job at a time, so a long direct Google submission can delay the next queued job; up to four jobs can still be queued.
 
@@ -98,6 +102,7 @@ data/
   secret.key          encryption key for saved provider keys
   model-catalog.json  cached OpenRouter model capabilities
   uploads/            re-encoded source images and uploaded reference videos
+  images/             completed PNG files
   videos/             completed MP4 files
 ```
 
@@ -120,6 +125,10 @@ The tests use mocked API responses and do not spend any credit. They need the `.
 
 ## Documentation
 
+- [OpenRouter image generation and reference editing](https://openrouter.ai/docs/guides/overview/multimodal/image-generation)
+- [Google image generation](https://ai.google.dev/gemini-api/docs/image-generation)
+- [Grok image editing](https://docs.grok.com/developers/model-capabilities/images/editing)
+- [Grok video editing](https://docs.grok.com/developers/model-capabilities/video/editing) and [extension](https://docs.grok.com/developers/model-capabilities/video/extension)
 - [xAI Video Generation](https://docs.x.ai/developers/model-capabilities/video/generation)
 - [xAI Image-to-Video](https://docs.x.ai/developers/model-capabilities/video/image-to-video)
 - [Google Gemini Omni Flash](https://ai.google.dev/gemini-api/docs/omni)

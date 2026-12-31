@@ -113,14 +113,19 @@ class Catalog:
         if provider != "openrouter":
             source = VIDEO_MODELS if provider == "grok" else GOOGLE_VIDEO_MODELS
             ratios = ASPECT_RATIOS if provider == "grok" else GOOGLE_ASPECT_RATIOS
-            return {"models": [{
+            models = [{
                 "id": key, "name": value["label"],
                 "durations": list(range(1 if provider == "grok" else 3, 16)),
                 "resolutions": list(value["resolutions"]),
                 "aspects": list(ratios), "modes": ["text", "image"],
                 "tasks": ["generate"], "video_upload": False, "audio_always": False,
                 "audio": provider == "grok", "automatic_aspect": provider == "grok",
-            } for key, value in source.items()], "stale": False}
+            } for key, value in source.items()]
+            for model in models:
+                if model["id"] == "grok-imagine-video":
+                    model["modes"].append("video")
+                    model.update(tasks=["edit", "extend"], video_upload=True)
+            return {"models": models, "stale": False}
         with self.lock:
             if not refresh and self.cached and time.time() - self.fetched < 3600:
                 return {"models": self.cached, "stale": False}
@@ -254,7 +259,9 @@ class Catalog:
             task = params.get("task", "generate")
             if task not in (model.get("tasks") or ["generate"]):
                 raise ValueError("The selected video task is not supported by this model.")
-            if (params["provider"] == "openrouter" and model["id"].startswith("x-ai/")
+            if params["provider"] == "grok" and task == "extend" and not 2 <= params["duration"] <= 10:
+                raise ValueError("Grok extensions must add 2 to 10 seconds.")
+            if ((params["provider"] == "grok" or model["id"].startswith("x-ai/"))
                     and task in ("edit", "extend") and params["audio"] != "auto"):
                 raise ValueError("This model manages audio automatically for edit and extend tasks.")
             if params.get("video_id") and not model.get("video_upload"):
@@ -287,6 +294,24 @@ class Providers:
                references: list[Path] | None = None, video: Path | None = None) -> dict:
         provider = params["provider"]
         mode = params.get("mode", "text")
+        if provider == "grok" and mode == "video":
+            task = params["task"]
+            if task not in ("edit", "extend") or params["model"] != "grok-imagine-video":
+                raise ProviderError("Unsupported Grok video operation.")
+            source = params.get("video_url")
+            if video:
+                source = "data:video/mp4;base64," + base64.b64encode(video.read_bytes()).decode("ascii")
+            if not source:
+                raise ProviderError("Provide a source clip.")
+            payload = {"model": params["model"], "prompt": params["prompt"], "video": {"url": source}}
+            if task == "extend":
+                payload["duration"] = params["duration"]
+            endpoint = "extensions" if task == "extend" else "edits"
+            result = request_json("POST", f"{GROK_ORIGIN}/v1/videos/{endpoint}", key, provider,
+                                  payload, timeout=300)
+            if not isinstance(result.get("request_id"), str) or not result["request_id"]:
+                raise ProviderError("Grok returned no request ID.")
+            return {"id": result["request_id"]}
         if provider == "grok":
             client = GrokVideoClient(key)
             request_id = client.create_video(

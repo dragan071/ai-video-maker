@@ -15,7 +15,7 @@ from typing import Annotated, Literal
 from urllib.parse import urlsplit
 
 from fastapi import Depends, FastAPI, HTTPException, Request
-from fastapi.responses import FileResponse, JSONResponse
+from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 from PIL import Image, ImageOps, UnidentifiedImageError
 from pydantic import BaseModel, ConfigDict, Field
@@ -23,7 +23,8 @@ from starlette.concurrency import run_in_threadpool
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
 from webapp.jobs import Worker
-from webapp.media import is_webm, validate_video
+from webapp.images import ImageCatalog
+from webapp.media import is_webm, validate_grok_clip, validate_video
 from webapp.providers import Catalog, ProviderError, Providers
 from webapp.storage import Store
 
@@ -76,7 +77,17 @@ class ClearLibrary(Body):
     keys: bool = False
 
 
-def save_image(store: Store, user_id: str, content: bytes):
+class ImageGeneration(Body):
+    provider: Provider
+    model: str = Field(min_length=1, max_length=150)
+    mode: Literal["text", "image"]
+    prompt: str = Field(min_length=1, max_length=10000)
+    resolution: str = Field(min_length=1, max_length=20)
+    aspect_ratio: str = Field(min_length=1, max_length=20)
+    image_ids: list[UploadId] = Field(default_factory=list, max_length=4)
+
+
+def save_image(store: Store, user_id: str, content: bytes, *, library_copy=False):
     try:
         with warnings.catch_warnings():
             warnings.simplefilter("error", Image.DecompressionBombWarning)
@@ -91,13 +102,22 @@ def save_image(store: Store, user_id: str, content: bytes):
                 filename = image_id + ".png"
                 destination = store.root / "uploads" / filename
                 # Re-encoding strips EXIF/GPS and guarantees a decodable image.
-                image.convert("RGBA" if "A" in image.getbands() else "RGB").save(destination, "PNG")
+                image = image.convert("RGBA" if image.has_transparency_data else "RGB")
+                image.info.clear()
+                original_size = image.size
+                image.save(destination, "PNG")
+                if library_copy and destination.stat().st_size > MAX_UPLOAD:
+                    # Keep the original result intact. Bound the edit copy even for noisy RGBA.
+                    scale = (MAX_UPLOAD / (5 * image.width * image.height)) ** 0.5
+                    image.thumbnail((max(1, int(image.width * scale)), max(1, int(image.height * scale))),
+                                    Image.Resampling.LANCZOS)
+                    image.save(destination, "PNG")
                 if destination.stat().st_size > MAX_UPLOAD:
                     destination.unlink()
                     raise ValueError("The decoded image is too large. Resize it and try again.")
         store.add_upload(user_id, image_id, filename, "image/png")
         return {"id": image_id, "url": f"/api/uploads/{image_id}",
-                "width": image.width, "height": image.height}
+                "width": image.width, "height": image.height, "resized": image.size != original_size}
     except (UnidentifiedImageError, OSError, Image.DecompressionBombError, Image.DecompressionBombWarning):
         raise ValueError("The image is unreadable or too large. Choose a smaller PNG, JPEG or WebP.") from None
 
@@ -161,6 +181,7 @@ def create_app(data_dir: Path | None = None, *, start_worker: bool = True,
     workspace = {"id": local_id, "username": "Local workspace", "csrf": csrf}
     providers = providers or Providers(os.environ.get("OPENROUTER_API_ORIGIN", "https://openrouter.ai"))
     catalog = Catalog(store.root, providers.origin)
+    image_catalog = ImageCatalog(providers.origin)
     worker = Worker(store, providers)
 
     @asynccontextmanager
@@ -262,6 +283,22 @@ def create_app(data_dir: Path | None = None, *, start_worker: bool = True,
     def models(provider: Provider, refresh: bool = False, user=Depends(current_user)):
         return catalog.get(provider, refresh)
 
+    @app.get("/api/images/models/{provider}")
+    def image_models(provider: Provider, refresh: bool = False, user=Depends(current_user)):
+        return image_catalog.get(provider, refresh)
+
+    @app.post("/api/images/jobs", status_code=202)
+    def create_image(body: ImageGeneration, user=Depends(current_user)):
+        params = body.model_dump()
+        params["output"] = "image"
+        params["prompt"] = body.prompt.strip()
+        if not params["prompt"]:
+            raise ValueError("Describe the image or edit.")
+        image_catalog.validate(params)
+        job_id = store.create_job(user["id"], params)
+        worker.wakeup.set()
+        return store.public_job(store.job(user["id"], job_id))
+
     @app.post("/api/uploads", status_code=201)
     async def upload(request: Request, user=Depends(current_user)):
         content = bytearray()
@@ -331,6 +368,8 @@ def create_app(data_dir: Path | None = None, *, start_worker: bool = True,
                 upload = store.upload(user["id"], params["video_id"])
                 if not upload or not upload["mime"].startswith("video/"):
                     raise ValueError("Upload a reference video first.")
+                if body.provider == "grok":
+                    validate_grok_clip(store.root / "uploads" / upload["filename"], body.task)
             elif not params["video_url"]:
                 raise ValueError("Upload a video or paste a public HTTPS video URL first.")
         job_id = store.create_job(user["id"], params)
@@ -361,19 +400,49 @@ def create_app(data_dir: Path | None = None, *, start_worker: bool = True,
     @app.delete("/api/jobs/{job_id}")
     def delete(job_id: str, user=Depends(current_user)):
         owned_job(user, job_id)
-        store.delete_job(user["id"], job_id)
-        return {"ok": True}
+        removed = store.delete_job(user["id"], job_id)
+        return {"ok": True, "removed_uploads": removed}
 
     @app.get("/api/jobs/{job_id}/video")
     def video(job_id: str, download: bool = False, user=Depends(current_user)):
         job = owned_job(user, job_id)
-        if not job["filename"] or job["state"] != "completed":
+        if job["params"].get("output") == "image" or not job["filename"] or job["state"] != "completed":
             raise HTTPException(404, "The video is not ready.")
         path = store.root / "videos" / job["filename"]
         if not path.is_file():
             raise HTTPException(404, "The saved video file is no longer available.")
         return FileResponse(path, media_type="video/mp4",
                             filename=f'{job["provider"]}_{job_id[:8]}.mp4' if download else None)
+
+    def saved_image(user, job_id):
+        job = owned_job(user, job_id)
+        if job["params"].get("output") != "image" or job["state"] != "completed" or not job["filename"]:
+            raise HTTPException(404, "Image not ready.")
+        path = store.root / "images" / job["filename"]
+        if not path.is_file():
+            raise HTTPException(404, "Image no longer available.")
+        return path
+
+    @app.get("/api/jobs/{job_id}/image")
+    def image_result(job_id: str, download: bool = False, format: Literal["png", "jpeg", "webp"] = "png",
+                     user=Depends(current_user)):
+        path = saved_image(user, job_id)
+        filename = f"image_{job_id[:8]}.{format}"
+        if format == "png":
+            return FileResponse(path, media_type="image/png", filename=filename if download else None)
+        buffer = io.BytesIO()
+        with Image.open(path) as image:
+            if format == "jpeg":
+                rgb = Image.new("RGB", image.size, "white")
+                rgb.paste(image, mask=image.getchannel("A") if "A" in image.getbands() else None)
+                image = rgb
+            image.save(buffer, format.upper(), quality=95)
+        return Response(buffer.getvalue(), media_type="image/" + format,
+                        headers={"Content-Disposition": f'attachment; filename="{filename}"'})
+
+    @app.post("/api/jobs/{job_id}/source", status_code=201)
+    def reuse_image(job_id: str, user=Depends(current_user)):
+        return save_image(store, user["id"], saved_image(user, job_id).read_bytes(), library_copy=True)
 
     app.mount("/static", StaticFiles(directory=STATIC), name="static")
     return app

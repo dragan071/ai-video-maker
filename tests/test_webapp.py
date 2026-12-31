@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import io
 import json
 import sqlite3
@@ -18,6 +19,8 @@ from fastapi.testclient import TestClient
 from PIL import Image
 
 from webapp.providers import Catalog, ProviderError, Providers
+from webapp.images import generate_image, router_models
+from webapp.media import validate_grok_clip
 from webapp.server import create_app
 from webapp.storage import Store
 
@@ -182,6 +185,126 @@ class WebStudioTests(unittest.TestCase):
         })
         self.assertEqual(response.status_code, 202, response.text)
         return response.json()
+
+    def test_image_generation_download_edit_and_cleanup(self):
+        self.add_key("google", "google-test")
+        params = {"provider": "google", "model": "gemini-nano-banana-3", "mode": "text",
+                  "prompt": "Sunrise", "resolution": "1K", "aspect_ratio": "9:16"}
+        response = self.api("POST", "/api/images/jobs", json=params)
+        self.assertEqual(response.status_code, 202, response.text)
+        job_id = response.json()["id"]
+        result = {"steps": [{"type": "model_output", "content": [
+            {"type": "image", "data": base64.b64encode(make_image("JPEG")).decode()}]}]}
+        with patch("webapp.images.request_json", return_value=result) as request:
+            self.app.state.worker.process(self.store.claim())
+        payload = request.call_args.args[4]
+        self.assertEqual(payload["response_format"]["image_size"], "1K")
+        self.assertEqual(payload["input"][0]["text"], "Sunrise")
+        url = f"/api/jobs/{job_id}"
+        done = self.client.get(url).json()
+        self.assertTrue(done["has_image"])
+        self.assertFalse(done["has_video"])
+        self.assertEqual(self.store.job(self.user_id, job_id)["secret"], "")
+        self.assertEqual(self.client.get(url + "/video").status_code, 404)
+        for fmt in ("png", "jpeg", "webp"):
+            response = self.client.get(url + "/image?download=true&format=" + fmt)
+            self.assertEqual(response.headers["content-type"], "image/" + fmt)
+            with Image.open(io.BytesIO(response.content)) as img:
+                self.assertEqual(img.format, fmt.upper())
+                self.assertFalse(img.getexif())
+        source = self.api("POST", url + "/source").json()
+        with patch("webapp.server.MAX_UPLOAD", 90):
+            resized = self.api("POST", url + "/source").json()
+        self.assertTrue(resized["resized"])
+        self.assertLess(resized["width"], source["width"])
+        edit = {**params, "mode": "image", "image_ids": [source["id"]]}
+        self.assertEqual(self.api("POST", "/api/images/jobs", json=edit).status_code, 202)
+        self.api("DELETE", url)
+        self.assertFalse((self.store.root / "images" / (job_id + ".png")).exists())
+        with patch("webapp.images.request_json", return_value=result) as request:
+            self.app.state.worker.process(self.store.claim())
+        self.assertEqual(request.call_args.args[4]["input"][1]["mime_type"], "image/png")
+        self.store.clear_library(self.user_id)
+        self.assertFalse(list((self.store.root / "images").iterdir()))
+
+    def test_image_restart_reconciles_png_without_resubmission(self):
+        self.add_key("google", "test-only")
+        params = {"provider": "google", "model": "gemini-nano-banana-3", "mode": "text",
+                  "prompt": "A lake", "resolution": "1K", "aspect_ratio": "1:1"}
+        saved, interrupted = [self.api("POST", "/api/images/jobs", json=params).json()["id"]
+                              for _ in range(2)]
+        self.store.update_job(saved, state="downloading")
+        self.store.update_job(interrupted, state="submitting")
+        (self.store.root / "images" / (saved + ".png")).write_bytes(make_image())
+        self.store.recover()
+        self.assertIsNone(self.store.claim())
+        self.assertTrue(self.client.get(f"/api/jobs/{saved}").json()["has_image"])
+        self.assertEqual(self.store.job(self.user_id, interrupted)["state"], "interrupted")
+        self.assertEqual(self.store.job(self.user_id, interrupted)["secret"], "")
+
+    def test_image_input_validation_and_invalid_output(self):
+        self.add_key("grok", "test-only")
+        data = {"provider": "grok", "model": "grok-imagine-image-2.0", "mode": "text",
+                "prompt": "Test", "resolution": "1K", "aspect_ratio": "1:1"}
+        for override in [{"mode": "image"}, {"model": "unknown"}, {"prompt": "  "},
+                         {"image_ids": ["a"*32]}, {"mode": "image", "image_ids": ["a"*32]},
+                         {"aspect_ratio": "7:8"}, {"resolution": "8K"}]:
+            self.assertEqual(self.api("POST", "/api/images/jobs", json={**data, **override}).status_code, 400)
+        job_id = self.api("POST", "/api/images/jobs", json=data).json()["id"]
+        with patch("webapp.images.request_json", return_value={"data": [{"b64_json": "YWJj"}]}) as req:
+            self.app.state.worker.process(self.store.claim())
+        self.assertTrue(req.call_args.args[1].endswith("/images/generations"))
+        self.assertFalse(self.store.job(self.user_id, job_id)["secret"])
+        self.assertEqual(self.client.get(f"/api/jobs/{job_id}/image").status_code, 404)
+        self.assertFalse(list((self.store.root / "images").iterdir()))
+
+    def test_image_models_and_edit_payloads(self):
+        model = {"id": "vendor/edit", "architecture": {"input_modalities": ["text", "image"]},
+                 "supported_parameters": {"input_references": {"min": 1, "max": 7}}}
+        parsed = router_models([model])[0]
+        self.assertEqual(parsed["modes"], ["image"])
+        self.assertEqual(parsed["max_references"], 4)
+        path = self.store.root / "test.png"
+        path.write_bytes(make_image())
+        data = {"model": "vendor/edit", "mode": "image", "prompt": "Test",
+                "aspect_ratio": "1:1", "resolution": "1K"}
+        result = {"data": [{"b64_json": base64.b64encode(make_image()).decode()}]}
+        for provider in ("openrouter", "grok"):
+            with patch("webapp.images.request_json", return_value=result) as request:
+                self.assertEqual(generate_image({**data, "provider": provider},
+                                 [path, path] if provider == "openrouter" else [path],
+                                 "test", self.providers.origin), make_image())
+            payload = request.call_args.args[4]
+            if provider == "openrouter":
+                self.assertEqual(len(payload["input_references"]), 2)
+                self.assertEqual(payload["response_format"], "b64_json")
+            else:
+                self.assertTrue(request.call_args.args[1].endswith("/images/edits"))
+                self.assertTrue(payload["image"]["url"].startswith("data:image/png;base64,"))
+
+    def test_grok_local_video_edit_and_extension(self):
+        self.add_key("grok", "test-only")
+        upload = self.api("POST", "/api/uploads/videos", content=MP4).json()
+        params = {"provider": "grok", "model": "grok-imagine-video", "mode": "video",
+                  "prompt": "Pan right", "duration": 6, "resolution": "720p",
+                  "aspect_ratio": "16:9", "task": "edit", "video_id": upload["id"]}
+        # Fixture uses MPEG-4 Part 2, not H.264/HEVC/AV1.
+        self.assertEqual(self.api("POST", "/api/jobs", json=params).status_code, 400)
+        path = self.store.root / "uploads" / (upload["id"] + ".mp4")
+        for task, endpoint in (("edit", "edits"), ("extend", "extensions")):
+            params["task"] = task
+            with patch("webapp.media.subprocess.check_output", return_value=b'{"format":{"duration":"3"},"streams":[{"codec_name":"h264"}]}'):
+                self.assertEqual(self.api("POST", "/api/jobs", json=params).status_code, 202)
+            with patch("webapp.providers.request_json", return_value={"request_id": "abc"}) as request:
+                self.assertEqual(Providers().submit(params, "test", None, "job", video=path), {"id": "abc"})
+            self.assertTrue(request.call_args.args[1].endswith("/videos/" + endpoint))
+            payload = request.call_args.args[4]
+            self.assertTrue(payload["video"]["url"].startswith("data:video/mp4;base64,"))
+            self.assertEqual("duration" in payload, task == "extend")
+            self.assertNotIn("aspect_ratio", payload)
+        with patch("webapp.media.subprocess.check_output", return_value=b'{"format":{"duration":"20"},"streams":[{"codec_name":"h264"}]}'):
+            with self.assertRaises(ValueError):
+                validate_grok_clip(path, "extend")
 
     def test_home_and_me_need_no_login(self):
         page = self.client.get("/")
@@ -414,9 +537,9 @@ class WebStudioTests(unittest.TestCase):
             second = self.api("POST", "/api/jobs", json={**payload, "prompt": "Second"}).json()
         self.store.update_job(first["id"], state="failed", remote={"id": "job-1", "terminal": True})
         self.store.update_job(second["id"], state="failed", remote={"id": "job-1", "terminal": True})
-        self.assertEqual(self.api("DELETE", f"/api/jobs/{first['id']}").status_code, 200)
+        self.assertEqual(self.api("DELETE", f"/api/jobs/{first['id']}").json()["removed_uploads"], [])
         self.assertEqual(self.client.get(upload["url"]).status_code, 200)
-        self.assertEqual(self.api("DELETE", f"/api/jobs/{second['id']}").status_code, 200)
+        self.assertEqual(self.api("DELETE", f"/api/jobs/{second['id']}").json()["removed_uploads"], [upload["id"]])
         self.assertEqual(self.client.get(upload["url"]).status_code, 404)
         self.assertEqual(list((self.store.root / "uploads").glob("*.png")), [])
 
