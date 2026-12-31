@@ -5,8 +5,11 @@ from __future__ import annotations
 import io
 import json
 import sqlite3
+import subprocess
 import tempfile
+import threading
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from unittest.mock import patch
 
@@ -19,7 +22,16 @@ from webapp.server import create_app
 from webapp.storage import Store
 
 
-MP4 = b"\x00\x00\x00\x18ftypmp42\x00\x00\x00\x00mp42isom" + b"\x00" * 32
+def video_fixture(fmt):
+    options = (["-c:v", "mpeg4", "-movflags", "frag_keyframe+empty_moov"]
+               if fmt == "mp4" else ["-c:v", "libvpx"])
+    return subprocess.check_output([
+        "ffmpeg", "-v", "error", "-f", "lavfi", "-i", "color=s=32x32:d=0.2",
+        *options, "-f", fmt, "pipe:1"])
+
+
+MP4 = video_fixture("mp4")
+WEBM = video_fixture("webm")
 
 
 def catalog_payload():
@@ -254,8 +266,8 @@ class WebStudioTests(unittest.TestCase):
         self.assertEqual(set(models), {
             "x-ai/grok-imagine-video-1.5-lite", "image/only", "google/gemini-omni-1.2-flash",
             "meta/muse-video-2", "x-ai/grok-imagine-video"})
-        self.assertEqual(models["x-ai/grok-imagine-video-1.5-lite"]["modes"], ["text", "image", "references"])
-        self.assertEqual(models["image/only"]["modes"], ["image", "references"])
+        self.assertEqual(models["x-ai/grok-imagine-video-1.5-lite"]["modes"], ["text", "image"])
+        self.assertEqual(models["image/only"]["modes"], ["image"])
         self.assertEqual(models["google/gemini-omni-1.2-flash"]["modes"],
                          ["text", "image", "references", "video"])
         self.assertTrue(models["google/gemini-omni-1.2-flash"]["video_upload"])
@@ -419,6 +431,131 @@ class WebStudioTests(unittest.TestCase):
             self.assertNotIn("sk-or-super-secret", message)
             self.assertIn("[redacted]", message)
 
+    def test_clear_during_upload_does_not_remove_inflight_file(self):
+        ready, release = threading.Event(), threading.Event()
+        original = self.store.add_upload
+
+        def delayed(*args):
+            ready.set()
+            self.assertTrue(release.wait(5))
+            original(*args)
+
+        with patch.object(self.store, "add_upload", delayed), ThreadPoolExecutor(1) as pool:
+            pending = pool.submit(self.api, "POST", "/api/uploads", content=make_image())
+            try:
+                self.assertTrue(ready.wait(5))
+                self.assertEqual(self.api("POST", "/api/library/clear", json={"keys": False}).status_code, 200)
+            finally:
+                release.set()
+            upload = pending.result().json()
+        self.assertEqual(self.client.get(upload["url"]).status_code, 200)
+
+    def test_cleanup_between_validation_and_insert(self):
+        for clear in (False, True):
+            with self.subTest(clear=clear), patch("webapp.providers.request_json", return_value=catalog_payload()):
+                upload = self.api("POST", "/api/uploads", content=make_image()).json()
+                job = self.create_job(mode="image", image_id=upload["id"])
+                self.store.update_job(job["id"], state="failed")
+                ready, release = threading.Event(), threading.Event()
+                original = self.store.create_job
+
+                def delayed(*args):
+                    ready.set()
+                    self.assertTrue(release.wait(5))
+                    return original(*args)
+
+                with patch.object(self.store, "create_job", delayed), ThreadPoolExecutor(1) as pool:
+                    payload = {k: v for k, v in job["params"].items() if k != "preview_aspect"}
+                    pending = pool.submit(self.api, "POST", "/api/jobs", json=payload)
+                    try:
+                        self.assertTrue(ready.wait(5))
+                        if clear:
+                            self.store.clear_library(self.user_id)
+                        else:
+                            self.store.delete_job(self.user_id, job["id"])
+                    finally:
+                        release.set()
+                    self.assertEqual(pending.result().status_code, 400)
+                self.assertEqual(self.store.list_jobs(self.user_id), [])
+
+    def test_cleanup_retries_failed_unlink_after_restart(self):
+        image = self.api("POST", "/api/uploads", content=make_image()).json()
+        path = self.store.root / "uploads" / (image["id"] + ".png")
+        with patch.object(Path, "unlink", side_effect=PermissionError):
+            self.store.clear_library(self.user_id)
+        self.assertTrue(path.exists())
+        restarted = Store(self.store.root)
+        restarted.recover()
+        self.assertFalse(path.exists())
+        with restarted.db() as db:
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM pending_deletions").fetchone()[0], 0)
+
+    def test_recovery_rejects_corrupt_legacy_download(self):
+        with patch("webapp.providers.request_json", return_value=catalog_payload()):
+            job_id = self.create_job()["id"]
+        self.store.update_job(job_id, state="downloading", remote={"id": "saved"})
+        (self.store.root / "videos" / f"{job_id}.mp4").write_bytes(MP4[:64])
+        self.store.recover()
+        self.assertEqual(self.store.job(self.user_id, job_id)["state"], "queued")
+
+    def test_recover_published_file_and_delete_unrecorded_output(self):
+        with patch("webapp.providers.request_json", return_value=catalog_payload()):
+            job_id = self.create_job()["id"]
+        self.store.update_job(job_id, state="downloading", remote={"id": "expired"})
+        path = self.store.root / "videos" / f"{job_id}.mp4"
+        path.write_bytes(MP4)
+        self.store.recover()
+        job = self.store.job(self.user_id, job_id)
+        self.assertEqual((job["state"], job["secret"], job["filename"]), ("completed", "", path.name))
+        self.assertIsNone(self.store.claim())
+        self.store.update_job(job_id, state="failed", filename=None)
+        self.store.delete_job(self.user_id, job_id)
+        self.assertFalse(path.exists())
+
+    def test_resume_and_recovery_obey_capacity(self):
+        with patch("webapp.providers.request_json", return_value=catalog_payload()):
+            job_id = self.create_job()["id"]
+            self.store.update_job(job_id, state="interrupted", remote={"id": "saved"})
+            for _ in range(4):
+                self.create_job()
+        self.store.recover()
+        self.assertEqual(self.store.job(self.user_id, job_id)["state"], "interrupted")
+        response = self.api("POST", f"/api/jobs/{job_id}/resume")
+        self.assertEqual(response.status_code, 400)
+        self.assertIn("four active", response.json()["detail"])
+        self.store.update_job(self.store.claim()["id"], state="completed")
+        self.assertEqual(self.store.claim()["id"], job_id)
+
+    def test_no_remote_clears_snapshot_and_key_status_syncs(self):
+        with patch("webapp.providers.request_json", return_value=catalog_payload()):
+            job_id = self.create_job()["id"]
+        with patch.object(self.providers, "submit", side_effect=ProviderError("Unavailable")):
+            self.app.state.worker.process(self.store.claim())
+        self.assertEqual(self.store.job(self.user_id, job_id)["secret"], "")
+        self.assertTrue(self.client.get("/api/jobs").json()["keys"]["openrouter"])
+        self.add_key(key="")
+        self.assertFalse(self.client.get("/api/jobs").json()["keys"]["openrouter"])
+
+    def test_explicit_reference_limit(self):
+        catalog = catalog_payload()
+        model = catalog["data"][0]
+        model["input_modalities"] = [{"type": "image", "max_items": 1,
+                                      "supported_inputs": {"role": {"values": ["reference"]}}}]
+        with patch("webapp.providers.request_json", return_value=catalog):
+            self.add_key()
+            ids = [self.api("POST", "/api/uploads", content=make_image()).json()["id"] for _ in range(2)]
+            data = dict(provider="openrouter", model=model["id"], mode="references", prompt="Lake",
+                        duration=4, resolution="720p", aspect_ratio="16:9", audio="auto")
+            self.assertEqual(self.api("POST", "/api/jobs", json={**data, "image_ids": ids}).status_code, 400)
+            self.assertEqual(self.api("POST", "/api/jobs", json={**data, "image_ids": ids[:1]}).status_code, 202)
+
+    def test_reject_damaged_and_audio_only_uploads(self):
+        audio = subprocess.check_output(["ffmpeg", "-v", "error", "-f", "lavfi", "-i",
+            "anullsrc=d=0.2", "-movflags", "frag_keyframe+empty_moov", "-f", "mp4", "pipe:1"])
+        for invalid in (MP4[:64], WEBM[:32], audio, video_fixture("matroska")):
+            self.assertEqual(self.api("POST", "/api/uploads/videos", content=invalid).status_code, 400)
+        self.assertEqual(list((self.store.root / "uploads").iterdir()), [])
+
     def test_restart_recovery(self):
         with patch("webapp.providers.request_json", return_value=catalog_payload()):
             first = self.create_job(prompt="Saved remote")
@@ -438,6 +575,7 @@ class WebStudioTests(unittest.TestCase):
         self.store.recover()
         self.assertEqual(self.store.job(self.user_id, first["id"])["state"], "queued")
         self.assertEqual(self.store.job(self.user_id, second["id"])["state"], "interrupted")
+        self.assertEqual(self.store.job(self.user_id, second["id"])["secret"], "")
         self.assertIn("Server stopped during submission", self.store.job(self.user_id, second["id"])["message"])
         self.assertEqual(self.store.job(self.user_id, third["id"])["state"], "queued")
         self.assertEqual(self.store.job(self.user_id, fourth["id"])["state"], "queued")
@@ -472,7 +610,7 @@ class WebStudioTests(unittest.TestCase):
             self.assertEqual(self.client.get(video["url"]).content, MP4)
             self.assertEqual(self.api("POST", "/api/uploads/videos", content=b"not a video",
                                       headers={"Content-Type": "video/mp4"}).status_code, 400)
-            webm = self.api("POST", "/api/uploads/videos", content=b"\x1a\x45\xdf\xa3" + b"\x00" * 20,
+            webm = self.api("POST", "/api/uploads/videos", content=WEBM,
                             headers={"Content-Type": "video/webm"})
             self.assertEqual(webm.status_code, 201, webm.text)
             self.assertEqual(webm.json()["mime"], "video/webm")
@@ -785,6 +923,12 @@ class ProvidersTests(unittest.TestCase):
                              "https://example.com/source.mp4")
             with patch("webapp.providers.request_json", return_value=submitted) as request:
                 providers.submit({**base, "model": "x-ai/grok-imagine-video", "mode": "video",
+                                  "task": "generate", "aspect_ratio": "9:16",
+                                  "video_url": "https://example.com/source.mp4"},
+                                 "key", None, "local-job")
+            self.assertEqual(request.call_args.args[4]["aspect_ratio"], "9:16")
+            with patch("webapp.providers.request_json", return_value=submitted) as request:
+                providers.submit({**base, "model": "x-ai/grok-imagine-video", "mode": "video",
                                   "task": "edit", "audio": "on",
                                   "video_url": "https://example.com/source.mp4"},
                                  "key", None, "local-job")
@@ -910,7 +1054,7 @@ class ProvidersTests(unittest.TestCase):
             ("grok", {"url": "https://vidgen.x.ai/video.mp4"}),
         ):
             with self.subTest(provider=provider):
-                factory, _calls = self.fake_download_client([httpx.Response(200, content=b"not an mp4")])
+                factory, _calls = self.fake_download_client([httpx.Response(200, content=MP4[:64])])
                 with patch("webapp.providers.httpx.Client", factory):
                     with self.assertRaises(ProviderError):
                         providers.download(provider, result, "key", target, event)

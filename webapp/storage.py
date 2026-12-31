@@ -14,6 +14,7 @@ from contextlib import contextmanager
 from pathlib import Path
 
 from cryptography.fernet import Fernet
+from webapp.media import validate_video
 
 
 PROVIDERS = ("openrouter", "grok", "google")
@@ -75,6 +76,8 @@ class Store:
                     filename TEXT, progress INTEGER, cost REAL
                 );
                 CREATE INDEX IF NOT EXISTS jobs_owner ON jobs(user_id, created);
+                CREATE TABLE IF NOT EXISTS pending_deletions (path TEXT PRIMARY KEY);
+                CREATE TABLE IF NOT EXISTS deferred_resumes (id TEXT PRIMARY KEY);
             """)
         self.path.chmod(0o600)
 
@@ -192,21 +195,36 @@ class Store:
                              (upload_id, user_id)).fetchone()
         return dict(row) if row else None
 
-    def create_job(self, user_id: str, params: dict, key: str) -> str:
+    @staticmethod
+    def _check_capacity(db, user_id):
+        count = db.execute(
+            "SELECT COUNT(*) FROM jobs WHERE user_id=? AND state IN (?, ?, ?, ?)",
+            (user_id, *ACTIVE)).fetchone()[0]
+        if count >= 4:
+            raise ValueError("You already have four active jobs. Wait for one to finish.")
+
+    def create_job(self, user_id: str, params: dict) -> str:
         job_id = uuid.uuid4().hex
         now = time.time()
         with self.db() as db:
             db.execute("BEGIN IMMEDIATE")
-            count = db.execute(
-                "SELECT COUNT(*) FROM jobs WHERE user_id=? AND state IN (?, ?, ?, ?)",
-                (user_id, *ACTIVE)).fetchone()[0]
-            if count >= 4:
-                raise ValueError("You already have four active jobs. Wait for one to finish.")
+            self._check_capacity(db, user_id)
+            for upload_id in self._upload_ids(params):
+                upload = db.execute("SELECT filename,mime FROM uploads WHERE user_id=? AND id=?",
+                                    (user_id, upload_id)).fetchone()
+                expected = "video/" if upload_id == params.get("video_id") else "image/"
+                if (not upload or not upload["mime"].startswith(expected)
+                        or not (self.root / "uploads" / upload["filename"]).is_file()):
+                    raise ValueError("An upload is no longer available. Upload it again.")
+            credential = db.execute("SELECT secret FROM credentials WHERE user_id=? AND provider=?",
+                                    (user_id, params["provider"])).fetchone()
+            if not credential:
+                raise ValueError("Add your API key for this provider in Settings first.")
             db.execute("""INSERT INTO jobs
                 (id,user_id,provider,params,secret,state,created,updated,message)
                 VALUES (?,?,?,?,?,'queued',?,?,'Waiting in queue')
             """, (job_id, user_id, params["provider"], json.dumps(params),
-                  self.encrypt(key), now, now))
+                  credential["secret"], now, now))
         return job_id
 
     @staticmethod
@@ -240,20 +258,64 @@ class Store:
         with self.db() as db:
             db.execute("UPDATE jobs SET " + ",".join(f"{k}=?" for k in fields) + " WHERE id=?",
                        (*fields.values(), job_id))
+            if fields.get("state") in ("failed", "interrupted", "completed"):
+                db.execute("""UPDATE jobs SET secret='' WHERE id=? AND
+                    (state='completed' OR remote IS NULL OR json_extract(remote,'$.terminal')=1)""",
+                           (job_id,))
 
     def recover(self):
         # A crashed submission may already have been billed: never resubmit it.
+        self._finish_deletions()
         with self.db() as db:
+            candidates = db.execute("""SELECT id FROM jobs WHERE filename IS NULL
+                AND state IN ('downloading','interrupted','failed')""").fetchall()
+        # Older releases only verified the header. Decode outside the write lock.
+        for row in candidates:
+            filename = row["id"] + ".mp4"
+            path = self.root / "videos" / filename
+            if not path.is_file():
+                continue
+            try:
+                validate_video(path)
+            except ValueError:
+                continue
+            with self.db() as db:
+                db.execute("""UPDATE jobs SET state='completed', filename=?, progress=100,
+                    message='Ready to watch', secret='', updated=? WHERE id=? AND filename IS NULL
+                    AND state IN ('downloading','interrupted','failed')""",
+                           (filename, time.time(), row["id"]))
+        with self.db() as db:
+            db.execute("BEGIN IMMEDIATE")
             db.execute("""UPDATE jobs SET state='queued', message='Resuming saved request'
                 WHERE remote IS NOT NULL AND state IN
-                    ('running','downloading','submitting','interrupted')""")
+                    ('running','downloading','submitting')""")
             db.execute("""UPDATE jobs SET state='interrupted',
                 message='Server stopped during submission. Check your provider before generating again.'
                 WHERE state IN ('submitting','running','downloading') AND remote IS NULL""")
+            db.execute("""UPDATE jobs SET secret='' WHERE state IN ('interrupted','failed')
+                AND (remote IS NULL OR json_extract(remote,'$.terminal')=1)""")
+            db.execute("DELETE FROM deferred_resumes")
+            db.execute("""INSERT INTO deferred_resumes SELECT id FROM jobs WHERE state='interrupted'
+                    AND remote IS NOT NULL AND secret!=''""")
+            self._resume_waiting(db)
+
+    def _resume_waiting(self, db):
+        # Only retry requests deferred at startup, never loop on a fresh worker error.
+        for row in db.execute("""SELECT d.id,j.user_id,j.state FROM deferred_resumes d
+                LEFT JOIN jobs j ON d.id=j.id ORDER BY j.created""").fetchall():
+            if row["state"] == "interrupted":
+                try:
+                    self._check_capacity(db, row["user_id"])
+                except ValueError:
+                    continue
+                db.execute("UPDATE jobs SET state='queued', message='Resuming saved request' WHERE id=?",
+                           (row["id"],))
+            db.execute("DELETE FROM deferred_resumes WHERE id=?", (row["id"],))
 
     def claim(self):
         with self.db() as db:
             db.execute("BEGIN IMMEDIATE")
+            self._resume_waiting(db)
             row = db.execute("SELECT * FROM jobs WHERE state='queued' ORDER BY created LIMIT 1").fetchone()
             if row:
                 db.execute("UPDATE jobs SET state='submitting', updated=? WHERE id=?",
@@ -269,6 +331,7 @@ class Store:
                 raise ValueError("This job has no saved request to resume.")
             if job["remote"].get("terminal"):
                 raise ValueError("The provider has ended this job. Create a new video instead.")
+            self._check_capacity(db, user_id)
             db.execute("UPDATE jobs SET state='queued', message='Resuming saved request' WHERE id=?",
                        (job_id,))
 
@@ -284,6 +347,34 @@ class Store:
             ids.update(value for value in values if isinstance(value, str) and value)
         return ids
 
+    def _video_paths(self, row):
+        folder = self.root / "videos"
+        paths = {folder / f"{row['id']}.mp4", folder / f"{row['id']}.mp4.part"}
+        if row["filename"]:
+            paths.add(folder / row["filename"])
+        return paths
+
+    def _schedule_deletions(self, db, paths):
+        db.executemany("INSERT OR IGNORE INTO pending_deletions VALUES (?)",
+                       ((str(path.relative_to(self.root)),) for path in paths))
+
+    def _finish_deletions(self):
+        with self.db() as db:
+            pending = db.execute("SELECT path FROM pending_deletions").fetchall()
+        done = []
+        for row in pending:
+            path = self.root / row["path"]
+            if path.parent not in (self.root / "uploads", self.root / "videos"):
+                continue
+            try:
+                path.unlink(missing_ok=True)
+            except OSError:
+                continue  # Retry on the next cleanup or restart.
+            done.append((row["path"],))
+        if done:
+            with self.db() as db:
+                db.executemany("DELETE FROM pending_deletions WHERE path=?", done)
+
     def delete_job(self, user_id: str, job_id: str):
         with self.db() as db:
             db.execute("BEGIN IMMEDIATE")
@@ -296,19 +387,17 @@ class Store:
             db.execute("DELETE FROM jobs WHERE id=?", (job_id,))
             remaining = db.execute("SELECT params FROM jobs WHERE user_id=?",
                                    (user_id,)).fetchall()
-        if row["filename"]:
-            (self.root / "videos" / row["filename"]).unlink(missing_ok=True)
-        (self.root / "videos" / f"{job_id}.mp4.part").unlink(missing_ok=True)
-        # Remove source uploads once no remaining job refers to them.
-        referenced = set()
-        for remaining_row in remaining:
-            referenced |= self._upload_ids(json.loads(remaining_row["params"]))
-        for upload_id in self._upload_ids(json.loads(row["params"])) - referenced:
-            upload = self.upload(user_id, upload_id)
-            with self.db() as db:
-                db.execute("DELETE FROM uploads WHERE id=? AND user_id=?", (upload_id, user_id))
-            if upload:
-                (self.root / "uploads" / upload["filename"]).unlink(missing_ok=True)
+            paths = self._video_paths(row)
+            unused = self._upload_ids(json.loads(row["params"]))
+            for other in remaining:
+                unused -= self._upload_ids(json.loads(other["params"]))
+            for upload_id in unused:
+                upload = db.execute("DELETE FROM uploads WHERE id=? AND user_id=? RETURNING filename",
+                                    (upload_id, user_id)).fetchone()
+                if upload:
+                    paths.add(self.root / "uploads" / upload["filename"])
+            self._schedule_deletions(db, paths)
+        self._finish_deletions()
 
     def clear_library(self, user_id: str, clear_keys: bool = False) -> dict:
         with self.db() as db:
@@ -318,15 +407,15 @@ class Store:
                 (user_id, *ACTIVE)).fetchone()[0]
             if active:
                 raise ValueError("Wait for active jobs to finish before clearing the library.")
-            db.execute("DELETE FROM jobs WHERE user_id=?", (user_id,))
-            db.execute("DELETE FROM uploads WHERE user_id=?", (user_id,))
+            paths = set()
+            for row in db.execute("DELETE FROM jobs WHERE user_id=? RETURNING id,filename", (user_id,)):
+                paths.update(self._video_paths(row))
+            for row in db.execute("DELETE FROM uploads WHERE user_id=? RETURNING filename", (user_id,)):
+                paths.add(self.root / "uploads" / row["filename"])
             if clear_keys:
                 db.execute("DELETE FROM credentials WHERE user_id=?", (user_id,))
-        for folder in ("uploads", "videos"):
-            directory = self.root / folder
-            for item in directory.iterdir():
-                if item.is_file():
-                    item.unlink(missing_ok=True)
+            self._schedule_deletions(db, paths)
+        self._finish_deletions()
         return self.key_status(user_id)
 
     @staticmethod

@@ -30,12 +30,18 @@ function toast(message, error = false) {
   $("#toast").hidden = false;
   toastTimer = setTimeout(() => { $("#toast").hidden = true; }, 6500);
 }
+function syncKeyStatus(keys) {
+  if (!keys || !Object.keys(providerNames).some(name => keys[name] !== state.keys[name])) return;
+  state.keys = keys;
+  renderKeys(true);
+  updateGenerate();
+}
 async function refreshToken() {
   const response = await fetch("/api/me", {credentials: "same-origin"});
   if (!response.ok) throw new Error("Server restarted. Reload the page.");
   const identity = await response.json();
   state.csrf = identity.csrf;
-  state.keys = identity.keys;
+  syncKeyStatus(identity.keys);
   return identity;
 }
 async function api(path, options = {}) {
@@ -111,16 +117,19 @@ function requestMode() {
   return state.images.length > 1 || !modes.includes("image") ||
     (modes.includes("references") && $("#as-reference").checked) ? "references" : "image";
 }
+function imageLimit() {
+  return Math.max(1, ...state.models.map(model => model.max_references || 0));
+}
 function syncImages() {
   const count = state.images.length;
   const modes = currentModel()?.modes || [];
-  const multiple = state.models.some(model => model.modes.includes("references"));
-  $("#images-file").multiple = multiple;
-  $("#images-zone").hidden = count >= (multiple ? 4 : 1);
+  const limit = imageLimit();
+  $("#images-file").multiple = limit > 1;
+  $("#images-zone").hidden = count >= limit;
   $("#reference-choice").hidden = count !== 1 || !modes.includes("image") || !modes.includes("references");
   $("#images-hint").textContent = !count
-    ? multiple ? "One image sets the first frame when supported. Add up to four for references." : "This provider accepts one starting image."
-    : !modes.includes(requestMode()) ? "Choose a model with reference support on OpenRouter or remove images until one remains."
+    ? limit > 1 ? `One image sets the first frame when supported. Add up to ${limit} for references.` : "This provider accepts one image."
+    : !modes.includes(requestMode()) || count > limit ? "Choose a model with reference support on OpenRouter or remove extra images."
     : requestMode() === "image" ? "Using this image as the first frame."
     : `Using ${count} reference image${count === 1 ? "" : "s"} to guide the scene.`;
 }
@@ -181,7 +190,7 @@ async function loadModels(refresh = false) {
 function renderModels() {
   let models = state.models.filter(model => supportsMode(model, state.mode));
   if (state.mode === "image" && state.images.length > 1) {
-    const compatible = models.filter(model => model.modes.includes("references"));
+    const compatible = models.filter(model => model.max_references >= state.images.length);
     if (compatible.length) models = compatible;
   }
   if (!models.length && state.models.length) {
@@ -235,7 +244,9 @@ $("#result-video").addEventListener("loadedmetadata", event => {
 function updateOptionControls() {
   const model = currentModel();
   if (!model) { updateGenerate(); return; }
-  const autoAspect = Boolean(model.automatic_aspect) && state.mode !== "text";
+  const task = state.mode === "video" ? $("#task").value : "generate";
+  const xaiTask = state.mode === "video" && model.id.startsWith("x-ai/") && ["edit", "extend"].includes(task);
+  const autoAspect = xaiTask || (model.automatic_aspect && state.mode === "image");
   $("#aspect").disabled = autoAspect;
   syncModeUI();
   if (state.mode === "image") syncImages();
@@ -243,12 +254,9 @@ function updateOptionControls() {
     const source = autoAspect && requestMode() === "image" && state.images[0];
     previewAspect(source ? `${source.width}:${source.height}` : $("#aspect").value);
   }
-  if (autoAspect) {
-    const option = $("#aspect").selectedOptions[0];
-    if (option) option.textContent = requestMode() === "image" ? "From image" : state.mode === "video" ? "From video" : "Automatic";
-  }
-  const task = state.mode === "video" ? $("#task").value : "generate";
-  const xaiTask = state.mode === "video" && model.id.startsWith("x-ai/") && ["edit", "extend"].includes(task);
+  const option = $("#aspect").selectedOptions[0];
+  if (option) option.textContent = !autoAspect ? option.value
+    : requestMode() === "image" ? "From image" : state.mode === "video" ? "From video" : "Automatic";
   $("#duration").disabled = xaiTask && task === "edit";
   $("#resolution").disabled = xaiTask;
   const audioLocked = !model.audio || Boolean(model.audio_always) || xaiTask;
@@ -274,6 +282,7 @@ function updateGenerate() {
   const model = currentModel();
   const modeReady = state.mode === "image"
     ? state.images.length > 0 && !state.imageUploading && model?.modes.includes(requestMode())
+      && (requestMode() !== "references" || state.images.length <= model.max_references)
     : state.mode === "video" ? !state.videoUploading && (Boolean(state.video) || Boolean($("#video-url").value.trim()))
     : true;
   $("#key-notice").hidden = Boolean(state.keys[provider]);
@@ -353,10 +362,10 @@ async function addImages(files) {
   const incoming = Array.from(files || []);
   if (!incoming.length || state.imageUploading) return;
   if (state.loading || !state.models.length) return toast("Wait for models to load.", true);
-  const multiple = state.models.some(model => model.modes.includes("references"));
-  const available = (multiple ? 4 : 1) - state.images.length;
-  if (!multiple && incoming.length > available) return toast("Use OpenRouter for multiple images, or select one image.", true);
-  if (available <= 0) return toast("You can add up to 4 images.", true);
+  const limit = imageLimit();
+  const available = limit - state.images.length;
+  if (limit === 1 && incoming.length > available) return toast("Use OpenRouter for multiple images, or select one image.", true);
+  if (available <= 0) return toast(`You can add up to ${limit} images.`, true);
   if (incoming.length > available) toast(`Only ${available} more image(s) can be added.`, true);
   const selected = incoming.slice(0, available);
   if (state.mode === "text") setMode("image");
@@ -540,6 +549,7 @@ async function pollJobs() {
   try {
     const result = await api("/api/jobs");
     if (!state.user) return;
+    syncKeyStatus(result.keys);
     state.jobs = result.jobs;
     const serialized = JSON.stringify(result.jobs);
     if (serialized !== lastJobs) {
@@ -558,12 +568,15 @@ async function pollJobs() {
   finally { if (state.user) pollTimer = setTimeout(pollJobs, document.hidden ? 10000 : 3000); }
 }
 setInterval(updateClock, 1000);
-function renderKeys() {
+function renderKeys(preserveInputs = false) {
+  $("#key-transport-warning").hidden = window.isSecureContext;
+  const existing = preserveInputs ? $$(".key-form input") : [];
+  const focused = existing.find(input => input === document.activeElement);
   const urls = {openrouter:"https://openrouter.ai/settings/keys",grok:"https://console.x.ai/",google:"https://aistudio.google.com/apikey"};
-  $("#key-forms").replaceChildren(...Object.entries(providerNames).map(([provider, name]) => {
+  $("#key-forms").replaceChildren(...Object.entries(providerNames).map(([provider, name], index) => {
     const form = element("form", undefined, "key-form"), heading = element("div", undefined, "key-heading");
     heading.append(element("h3", name), element("span", state.keys[provider] ? "Connected" : "Not connected", `status-pill ${state.keys[provider] ? "completed" : ""}`));
-    const label = element("label", "API key"), input = element("input");
+    const label = element("label", "API key"), input = existing[index] || element("input");
     input.type = "password"; input.autocomplete = "off"; input.maxLength = 4096; input.placeholder = state.keys[provider] ? "Enter a new key to replace the saved one" : "Paste your API key"; label.append(input);
     const row = element("div", undefined, "action-row"), link = element("a", "Get an API key ↗");
     link.href = urls[provider]; link.target = "_blank"; link.rel = "noreferrer"; row.append(link);
@@ -583,6 +596,7 @@ function renderKeys() {
       finally { save.disabled = false; }
     }); return form;
   }));
+  focused?.focus({preventScroll: true});
 }
 function resetUploads() {
   uploadRequest++; videoRequest++;

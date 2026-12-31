@@ -15,6 +15,7 @@ import httpx
 from google_api import GOOGLE_ASPECT_RATIOS, GOOGLE_VIDEO_MODELS
 from grok_api import ASPECT_RATIOS, VIDEO_MODELS, GrokVideoClient
 from image_input import encode_image
+from webapp.media import validate_video
 
 
 GROK_ORIGIN = "https://api.grok.com"
@@ -22,7 +23,28 @@ GOOGLE_ORIGIN = "https://generativelanguage.googleapis.com"
 OPENROUTER_ORIGINS = (
     "https://openrouter.ai", "https://eu.openrouter.ai", "https://us.openrouter.ai"
 )
-CATALOG_VERSION = 4
+CATALOG_VERSION = 5
+# OpenRouter's /videos/models image roles often describe frame_images only.
+# These exact model pages also document reference-to-video / subject references.
+REFERENCE_MODELS = {
+    "meta/muse-video-2", "x-ai/grok-imagine-video", "google/gemini-omni-1.2-flash",
+    "alibaba/wan-3.0", "alibaba/happywan", "alibaba/happyhorse-1.0", "alibaba/happyhorse-1.1",
+    "bytedance/seedance-2.0", "bytedance/seedance-2.0-mini", "bytedance/seedance-2.0-fast",
+    "bytedance/seedance-2.5", "bytedance/seedance-2.5-flash",
+}
+
+
+def reference_limit(model_id, inputs):
+    for descriptor in inputs if isinstance(inputs, list) else []:
+        if not isinstance(descriptor, dict) or descriptor.get("type") != "image":
+            continue
+        options = descriptor.get("supported_inputs")
+        role = options.get("role") if isinstance(options, dict) else None
+        roles = role.get("values") if isinstance(role, dict) else None
+        if model_id in REFERENCE_MODELS or (isinstance(roles, list) and "reference" in roles):
+            limit = descriptor.get("max_items", 4)
+            return min(4, limit) if type(limit) is int and limit > 0 else 0
+    return 0
 
 
 class ProviderError(Exception):
@@ -132,9 +154,7 @@ class Catalog:
                                 input_types.add(descriptor["type"])
                     if not input_types:
                         input_types |= required
-                        if frames:
-                            input_types.add("image")
-                    has_image = "image" in input_types or "first_frame" in frames
+                    max_references = reference_limit(model_id, raw_inputs)
                     has_video = "video" in input_types
                     raw_tasks = item.get("supported_tasks")
                     if raw_tasks is None:
@@ -177,7 +197,7 @@ class Catalog:
                         modes.append("text")
                     if "first_frame" in frames and "video" not in required and "generate" in tasks:
                         modes.append("image")
-                    if has_image and "generate" in tasks and "video" not in required:
+                    if max_references and "generate" in tasks and "video" not in required:
                         modes.append("references")
                     if has_video and "image" not in required:
                         modes.append("video")
@@ -191,6 +211,7 @@ class Catalog:
                         "id": model_id, "name": name,
                         "durations": durations, "resolutions": resolutions,
                         "aspects": aspects, "modes": modes, "tasks": tasks,
+                        "max_references": max_references if "references" in modes else 0,
                         "video_upload": bool(has_video and audio_always),
                         "audio_always": audio_always,
                         "audio": bool(has_audio_toggle and not audio_always),
@@ -223,6 +244,8 @@ class Catalog:
         ):
             if params[key] not in model[allowed]:
                 raise ValueError(f"The selected {key.replace('_', ' ')} is not supported by this model.")
+        if params["mode"] == "references" and len(params["image_ids"]) > model["max_references"]:
+            raise ValueError("Too many reference images for this model.")
         if params["provider"] == "google" and params["audio"] == "off":
             raise ValueError("This Google model generates audio automatically.")
         if not model["audio"] and params["audio"] != "auto":
@@ -460,6 +483,10 @@ class Providers:
                                 output.write(chunk)
                         if not size or b"ftyp" not in prefix:
                             raise ProviderError("The download was not a valid MP4 container.")
+                        try:
+                            validate_video(partial)
+                        except ValueError as exc:
+                            raise ProviderError(str(exc)) from None
                         partial.replace(target)
                         return
                 raise ProviderError("Too many redirects while downloading the video.")

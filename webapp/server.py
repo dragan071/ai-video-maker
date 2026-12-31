@@ -23,6 +23,7 @@ from starlette.concurrency import run_in_threadpool
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
 from webapp.jobs import Worker
+from webapp.media import is_webm, validate_video
 from webapp.providers import Catalog, ProviderError, Providers
 from webapp.storage import Store
 
@@ -127,18 +128,22 @@ def save_video(store: Store, user_id: str, content: bytes):
         raise ValueError("Choose an MP4 or WebM video.")
     if b"ftyp" in content[:32]:
         extension, mime = ".mp4", "video/mp4"
-    elif content[:4] == b"\x1a\x45\xdf\xa3":
+    elif is_webm(content):
         extension, mime = ".webm", "video/webm"
     else:
         raise ValueError("Choose an MP4 or WebM video.")
     video_id = uuid.uuid4().hex
     filename = video_id + extension
     destination = store.root / "uploads" / filename
-    destination.write_bytes(content)
-    if destination.stat().st_size > MAX_VIDEO:
-        destination.unlink(missing_ok=True)
+    if len(content) > MAX_VIDEO:
         raise ValueError("Choose a video smaller than 50 MB.")
-    store.add_upload(user_id, video_id, filename, mime)
+    try:
+        destination.write_bytes(content)
+        validate_video(destination, webm=extension == ".webm")
+        store.add_upload(user_id, video_id, filename, mime)
+    except Exception:
+        destination.unlink(missing_ok=True)
+        raise
     return {"id": video_id, "url": f"/api/uploads/{video_id}", "kind": "video",
             "mime": mime, "bytes": len(content)}
 
@@ -328,10 +333,7 @@ def create_app(data_dir: Path | None = None, *, start_worker: bool = True,
                     raise ValueError("Upload a reference video first.")
             elif not params["video_url"]:
                 raise ValueError("Upload a video or paste a public HTTPS video URL first.")
-        key = store.get_key(user["id"], params["provider"])
-        if not key:
-            raise ValueError("Add your API key for this provider in Settings first.")
-        job_id = store.create_job(user["id"], params, key)
+        job_id = store.create_job(user["id"], params)
         worker.wakeup.set()
         return store.public_job(store.job(user["id"], job_id))
 
@@ -342,7 +344,8 @@ def create_app(data_dir: Path | None = None, *, start_worker: bool = True,
 
     @app.get("/api/jobs")
     def jobs(user=Depends(current_user)):
-        return {"jobs": [store.public_job(j) for j in store.list_jobs(user["id"])]}
+        return {"jobs": [store.public_job(j) for j in store.list_jobs(user["id"])],
+                "keys": store.key_status(user["id"])}
 
     @app.get("/api/jobs/{job_id}")
     def job(job_id: str, user=Depends(current_user)):

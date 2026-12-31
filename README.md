@@ -24,7 +24,7 @@ This repository contains one interface: a responsive **local web studio** for yo
 
 ## Install and run
 
-You need Python 3.10 or newer. The web stack uses FastAPI, Uvicorn, httpx, cryptography and Pillow in a project virtual environment.
+You need Python 3.10 or newer with SQLite 3.35+ and JSON support, and `ffmpeg` on the server's PATH. FFmpeg decodes video tracks locally to check uploads and downloads before use. The web stack uses FastAPI, Uvicorn, httpx, cryptography and Pillow in a project virtual environment.
 
 ```bash
 cd ai-video-maker
@@ -42,6 +42,8 @@ Shared LAN workspace — no login. Use only on a trusted network.
 ```
 
 Open the `localhost` address on the server computer or the `LAN` address on a phone connected to the same Wi-Fi. Keep the terminal running while you use the studio. Press `Ctrl+C` to stop the server.
+
+**Enter API keys at `http://localhost:8000` on the server computer.** The default LAN URL uses plain HTTP. Encryption in SQLite protects stored keys only; a key entered over LAN HTTP travels unencrypted. For local-only access, run `.venv/bin/python web_app.py --host 127.0.0.1`. Use trusted HTTPS if you need to enter secrets remotely.
 
 Useful options:
 
@@ -106,11 +108,11 @@ data/
 - Back up `data/` together with `secret.key` if you want to keep saved keys. If `secret.key` is lost, saved provider keys cannot be decrypted and must be entered again. Do not commit or share the `data/` folder.
 - The server sets private permissions on its data directory and database files. Do not expose port `8000` to the public internet; use it only on your trusted LAN.
 
-If you stop the server while a request has already been submitted, the studio does not blindly resubmit an unknown request after restart. Jobs with a saved provider ID resume automatically; jobs stopped during submission are marked as needing attention so you can check the provider dashboard first.
+On restart, the studio checks for finished downloads and validates them before contacting the provider. Interrupted jobs with a saved provider ID resume as queue slots open. If submission stopped before an ID was saved, check the provider dashboard before starting another job. If the filesystem blocks a deletion, the studio retries it on the next cleanup or restart. Files outside the database's records are left alone.
 
 ## Tests
 
-The tests use mocked API responses and do not spend any credit. They need the `.venv` dependencies:
+The tests use mocked API responses and do not spend any credit. They need the `.venv` dependencies and FFmpeg with the MPEG-4, AAC and libvpx encoders for short local test fixtures:
 
 ```bash
 .venv/bin/python -m unittest discover -s tests -v

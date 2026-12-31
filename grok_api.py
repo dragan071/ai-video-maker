@@ -41,6 +41,14 @@ class GrokAPIError(Exception):
     """An error that can be shown directly in the user interface."""
 
 
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+_api_opener = urllib.request.build_opener(_NoRedirect())
+
+
 class GrokVideoClient:
     def __init__(self, api_key: str, request_timeout: int = 60) -> None:
         self.api_key = api_key.strip()
@@ -184,10 +192,11 @@ class GrokVideoClient:
             method=method,
         )
         try:
-            with urllib.request.urlopen(request, timeout=self.request_timeout) as response:
+            with _api_opener.open(request, timeout=self.request_timeout) as response:
                 raw = response.read()
         except urllib.error.HTTPError as exc:
-            raw = exc.read()
+            with exc:
+                raw = exc.read()
             detail = self._error_detail_from_response(raw)
             message = f"xAI API error (HTTP {exc.code})"
             if detail:

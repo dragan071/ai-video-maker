@@ -143,15 +143,16 @@ class GoogleVideoClient:
                 "Accept": "application/json",
                 "Content-Type": "application/json",
                 "User-Agent": USER_AGENT,
-                "x-goog-api-key": self.api_key,
             },
             method="POST",
         )
+        request.add_unredirected_header("x-goog-api-key", self.api_key)
         try:
             with urllib.request.urlopen(request, timeout=self.request_timeout) as response:
                 raw = response.read()
         except urllib.error.HTTPError as exc:
-            raw = exc.read()
+            with exc:
+                raw = exc.read()
             detail = self._error_detail_from_response(raw)
             message = f"Google API error (HTTP {exc.code})"
             if detail:

@@ -3,6 +3,7 @@ import json
 import tempfile
 import unittest
 import urllib.error
+from email.message import Message
 from pathlib import Path
 from unittest.mock import Mock, patch
 
@@ -27,7 +28,16 @@ class GrokVideoClientTests(unittest.TestCase):
     def setUp(self):
         self.client = GrokVideoClient("test-secret")
 
-    @patch("grok_api.urllib.request.urlopen")
+    def test_authenticated_request_refuses_redirect(self):
+        headers = Message()
+        headers["Location"] = "https://other.example/result"
+        response = Mock(code=302, msg="Found", closed=False, info=lambda: headers, read=lambda: b"")
+        with patch("urllib.request.HTTPSHandler.do_open", return_value=response) as send:
+            with self.assertRaisesRegex(GrokAPIError, "302"):
+                self.client._request_json("POST", "/videos/generations", {})
+            self.assertEqual(send.call_count, 1)
+
+    @patch("grok_api._api_opener.open")
     def test_create_video_sends_options_without_exposing_key_in_payload(self, urlopen):
         urlopen.return_value = FakeResponse(b'{"request_id":"request-123"}')
 
@@ -57,7 +67,7 @@ class GrokVideoClientTests(unittest.TestCase):
             },
         )
 
-    @patch("grok_api.urllib.request.urlopen")
+    @patch("grok_api._api_opener.open")
     def test_create_image_to_video_sends_data_uri_and_omits_aspect_ratio(self, urlopen):
         urlopen.return_value = FakeResponse(b'{"request_id":"image-request"}')
         with tempfile.TemporaryDirectory() as directory:
@@ -121,7 +131,7 @@ class GrokVideoClientTests(unittest.TestCase):
             self.assertEqual(target.read_bytes(), b"fake-mp4-content")
             self.assertFalse(Path(str(target) + ".part").exists())
 
-    @patch("grok_api.urllib.request.urlopen")
+    @patch("grok_api._api_opener.open")
     def test_http_error_is_readable(self, urlopen):
         error = urllib.error.HTTPError(
             "https://api.x.ai/v1/videos/generations",

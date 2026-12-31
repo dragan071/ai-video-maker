@@ -75,6 +75,7 @@ class GoogleVideoClientTests(unittest.TestCase):
         request = urlopen.call_args.args[0]
         self.assertEqual(request.full_url, "https://generativelanguage.googleapis.com/v1beta/interactions")
         self.assertEqual(request.get_header("X-goog-api-key"), "google-test-secret")
+        self.assertNotIn("X-goog-api-key", request.headers)
         payload = json.loads(request.data.decode("utf-8"))
         self.assertEqual(
             payload,
