@@ -4,8 +4,8 @@ const $ = (selector) => document.querySelector(selector);
 const $$ = (selector) => Array.from(document.querySelectorAll(selector));
 const state = {
   user: null, ready: false, csrf: "", keys: {}, mode: "text", models: [], jobs: [],
-  selected: null, image: null, references: [], video: null,
-  sending: false, loading: false, referenceUploading: false, videoUploading: false
+  selected: null, images: [], video: null,
+  sending: false, loading: false, imageUploading: false, videoUploading: false
 };
 const providerNames = {openrouter: "OpenRouter", grok: "xAI / Grok", google: "Google / Gemini"};
 const taskNames = {generate: "Generate / reference", edit: "Edit video", extend: "Extend video"};
@@ -14,7 +14,7 @@ const taskHints = {
   edit: "Transforms the source clip. Duration rules depend on the model.",
   extend: "Continues the source clip; duration sets the added segment."
 };
-let pollTimer, toastTimer, modelsRequest = 0, uploadRequest = 0, referenceRequest = 0, videoRequest = 0;
+let pollTimer, toastTimer, modelsRequest = 0, uploadRequest = 0, videoRequest = 0;
 let lastJobs = "", lastPollFailed = false;
 
 function element(tag, text, className) {
@@ -102,9 +102,30 @@ function savePreferences() {
 function currentModel() {
   return state.models.find(model => model.id === $("#model").value);
 }
+function supportsMode(model, mode) {
+  return model.modes.includes(mode) || (mode === "image" && model.modes.includes("references"));
+}
+function requestMode() {
+  if (state.mode !== "image") return state.mode;
+  const modes = currentModel()?.modes || [];
+  return state.images.length > 1 || !modes.includes("image") ||
+    (modes.includes("references") && $("#as-reference").checked) ? "references" : "image";
+}
+function syncImages() {
+  const count = state.images.length;
+  const modes = currentModel()?.modes || [];
+  const multiple = state.models.some(model => model.modes.includes("references"));
+  $("#images-file").multiple = multiple;
+  $("#images-zone").hidden = count >= (multiple ? 4 : 1);
+  $("#reference-choice").hidden = count !== 1 || !modes.includes("image") || !modes.includes("references");
+  $("#images-hint").textContent = !count
+    ? multiple ? "One image sets the first frame when supported. Add up to four for references." : "This provider accepts one starting image."
+    : !modes.includes(requestMode()) ? "Choose a model with reference support on OpenRouter or remove images until one remains."
+    : requestMode() === "image" ? "Using this image as the first frame."
+    : `Using ${count} reference image${count === 1 ? "" : "s"} to guide the scene.`;
+}
 function syncModeUI() {
-  $("#upload-section").hidden = state.mode !== "image";
-  $("#references-section").hidden = state.mode !== "references";
+  $("#images-section").hidden = state.mode !== "image";
   $("#video-section").hidden = state.mode !== "video";
   $("#video-task-row").hidden = state.mode !== "video";
   $("#video-url").disabled = state.mode !== "video";
@@ -118,12 +139,12 @@ function syncModeUI() {
     video: ["Turn this scene into a snowy winter night, keeping the camera move…",
             "Describe how the source video should change, continue or be used."]
   };
-  $("#prompt").placeholder = copy[state.mode][0];
-  $("#prompt-hint").textContent = copy[state.mode][1];
+  $("#prompt").placeholder = copy[requestMode()][0];
+  $("#prompt-hint").textContent = copy[requestMode()][1];
 }
 function updateModeButtons() {
   $$("[data-mode]").forEach(button => {
-    button.disabled = state.loading || !state.models.some(model => model.modes.includes(button.dataset.mode));
+    button.disabled = state.loading || !state.models.some(model => supportsMode(model, button.dataset.mode));
   });
 }
 function setMode(mode) {
@@ -158,9 +179,13 @@ async function loadModels(refresh = false) {
   }
 }
 function renderModels() {
-  let models = state.models.filter(model => model.modes.includes(state.mode));
+  let models = state.models.filter(model => supportsMode(model, state.mode));
+  if (state.mode === "image" && state.images.length > 1) {
+    const compatible = models.filter(model => model.modes.includes("references"));
+    if (compatible.length) models = compatible;
+  }
   if (!models.length && state.models.length) {
-    const fallback = ["text", "image", "references", "video"].find(mode => state.models.some(model => model.modes.includes(mode)));
+    const fallback = ["text", "image", "video"].find(mode => state.models.some(model => supportsMode(model, mode)));
     if (fallback && fallback !== state.mode) { setMode(fallback); return; }
   }
   const previous = $("#model").value || preferences().model;
@@ -194,21 +219,38 @@ function renderOptions() {
   }
   updateOptionControls();
 }
+function previewAspect(aspect) {
+  const stage = $("#preview-stage");
+  const [width, height] = String(aspect).split(":").map(Number);
+  const portrait = width > 0 && height > width;
+  stage.classList.toggle("portrait", portrait);
+  stage.classList.toggle("square", width === height);
+  stage.style.aspectRatio = portrait ? `${width} / ${height}` : "";
+  stage.style.width = portrait ? `min(100%, ${72 * width / height}vh, 420px)` : "";
+}
+$("#result-video").addEventListener("loadedmetadata", event => {
+  const {videoWidth, videoHeight} = event.target;
+  previewAspect(`${videoWidth}:${videoHeight}`);
+});
 function updateOptionControls() {
   const model = currentModel();
   if (!model) { updateGenerate(); return; }
   const autoAspect = Boolean(model.automatic_aspect) && state.mode !== "text";
   $("#aspect").disabled = autoAspect;
-  const aspect = $("#aspect").value;
-  const stage = $("#preview-stage");
-  stage.classList.toggle("portrait", aspect === "9:16");
-  stage.classList.toggle("square", aspect === "1:1");
+  syncModeUI();
+  if (state.mode === "image") syncImages();
+  if (!state.selected) {
+    const source = autoAspect && requestMode() === "image" && state.images[0];
+    previewAspect(source ? `${source.width}:${source.height}` : $("#aspect").value);
+  }
   if (autoAspect) {
     const option = $("#aspect").selectedOptions[0];
-    if (option) option.textContent = state.mode === "image" ? "From image" : state.mode === "video" ? "From video" : "Automatic";
+    if (option) option.textContent = requestMode() === "image" ? "From image" : state.mode === "video" ? "From video" : "Automatic";
   }
   const task = state.mode === "video" ? $("#task").value : "generate";
   const xaiTask = state.mode === "video" && model.id.startsWith("x-ai/") && ["edit", "extend"].includes(task);
+  $("#duration").disabled = xaiTask && task === "edit";
+  $("#resolution").disabled = xaiTask;
   const audioLocked = !model.audio || Boolean(model.audio_always) || xaiTask;
   $("#audio").disabled = audioLocked;
   if (audioLocked) $("#audio").value = "auto";
@@ -230,8 +272,8 @@ function updateVideoSourceUI(model) {
 function updateGenerate() {
   const provider = $("#provider").value;
   const model = currentModel();
-  const modeReady = state.mode === "image" ? Boolean(state.image)
-    : state.mode === "references" ? state.references.length > 0 && !state.referenceUploading
+  const modeReady = state.mode === "image"
+    ? state.images.length > 0 && !state.imageUploading && model?.modes.includes(requestMode())
     : state.mode === "video" ? !state.videoUploading && (Boolean(state.video) || Boolean($("#video-url").value.trim()))
     : true;
   $("#key-notice").hidden = Boolean(state.keys[provider]);
@@ -242,6 +284,7 @@ $$("[data-mode]").forEach(button => button.addEventListener("click", () => {
 }));
 $("#provider").addEventListener("change", () => { ["#duration", "#resolution", "#aspect"].forEach(id => $(id).replaceChildren()); loadModels(); });
 $("#model").addEventListener("change", () => { renderOptions(); savePreferences(); });
+$("#as-reference").addEventListener("change", updateOptionControls);
 $("#task").addEventListener("change", () => { updateOptionControls(); savePreferences(); });
 ["#duration", "#resolution", "#aspect"].forEach(id => $(id).addEventListener("change", () => { savePreferences(); updateOptionControls(); }));
 $("#prompt").addEventListener("input", () => { $("#prompt-count").textContent = `${$("#prompt").value.length.toLocaleString()} / 10,000`; });
@@ -276,11 +319,8 @@ function bindDropTarget(target, accepts, onDrop) {
   return clear;
 }
 const clearImageDrop = bindDropTarget($("#create-form"),
-  () => state.mode === "image" || state.mode === "references",
-  files => {
-    if (state.mode === "image") uploadImage(files[0]);
-    else if (state.mode === "references") addReferenceFiles(files);
-  });
+  () => state.mode !== "video",
+  files => addImages(files));
 const clearVideoDrop = bindDropTarget($("#video-zone"),
   () => state.mode === "video" && $("#video-upload-block").hidden === false,
   files => uploadVideo(files[0]));
@@ -289,89 +329,64 @@ window.addEventListener("drop", event => {
   if (!hasFileDrag(event)) return;
   event.preventDefault(); clearImageDrop(); clearVideoDrop();
 });
-async function uploadImage(file) {
-  if (!file) return;
-  if (file.size > 20 * 1024 * 1024) return toast("Choose an image smaller than 20 MB.", true);
+function renderImages() {
+  const list = $("#images-preview");
+  list.replaceChildren(...state.images.map(image => {
+    const item = element("div", undefined, "reference-item");
+    const img = document.createElement("img");
+    img.src = image.url; img.alt = image.name;
+    const remove = element("button", "×");
+    remove.type = "button"; remove.setAttribute("aria-label", `Remove ${image.name}`);
+    remove.addEventListener("click", () => {
+      state.images = state.images.filter(entry => entry.id !== image.id);
+      if (!state.images.length) $("#as-reference").checked = false;
+      renderImages();
+    });
+    const label = element("small", image.name); label.title = image.name;
+    item.append(img, remove, label);
+    return item;
+  }));
+  list.hidden = !state.images.length;
+  if (state.mode === "image") renderModels();
+}
+async function addImages(files) {
+  const incoming = Array.from(files || []);
+  if (!incoming.length || state.imageUploading) return;
+  if (state.loading || !state.models.length) return toast("Wait for models to load.", true);
+  const multiple = state.models.some(model => model.modes.includes("references"));
+  const available = (multiple ? 4 : 1) - state.images.length;
+  if (!multiple && incoming.length > available) return toast("Use OpenRouter for multiple images, or select one image.", true);
+  if (available <= 0) return toast("You can add up to 4 images.", true);
+  if (incoming.length > available) toast(`Only ${available} more image(s) can be added.`, true);
+  const selected = incoming.slice(0, available);
+  if (state.mode === "text") setMode("image");
   const sequence = ++uploadRequest;
-  state.image = null; updateGenerate(); $("#upload-zone strong").textContent = "Uploading image…";
-  $("#image-file").disabled = true;
+  state.imageUploading = true; $("#images-file").disabled = true; updateGenerate();
   try {
-    const result = await api("/api/uploads", {method: "POST", body: file, headers: {"Content-Type": file.type || "application/octet-stream"}});
-    if (sequence !== uploadRequest) return;
-    state.image = result.id;
-    $("#source-preview").src = result.url;
-    $("#upload-name").textContent = file.name;
-    $("#upload-details").textContent = `${result.width} × ${result.height} · Ready to animate`;
-    $("#upload-preview").hidden = false; $("#upload-zone").hidden = true;
+    for (const file of selected) {
+      if (sequence !== uploadRequest) break;
+      if (file.size > 20 * 1024 * 1024) { toast(`Skipped ${file.name}: images must be under 20 MB.`, true); continue; }
+      $("#images-zone strong").textContent = `Uploading ${file.name}…`;
+      const result = await api("/api/uploads", {method: "POST", body: file, headers: {"Content-Type": file.type || "application/octet-stream"}});
+      if (sequence !== uploadRequest) break;
+      state.images.push({id: result.id, url: result.url, name: file.name, width: result.width, height: result.height});
+      renderImages();
+    }
   } catch (error) { if (sequence === uploadRequest) toast(error.message, true); }
   finally {
     if (sequence === uploadRequest) {
-      $("#image-file").disabled = false;
-      $("#upload-zone strong").textContent = "Choose or drop a source image";
+      state.imageUploading = false;
+      $("#images-file").disabled = false;
+      $("#images-file").value = "";
+      $("#images-zone strong").textContent = "Choose or drop images";
       updateGenerate();
     }
   }
 }
-$("#image-file").addEventListener("change", event => uploadImage(event.target.files[0]));
-$("#remove-image").addEventListener("click", () => {
-  uploadRequest++;
-  state.image = null; $("#image-file").value = ""; $("#image-file").disabled = false;
-  $("#source-preview").removeAttribute("src");
-  $("#upload-zone strong").textContent = "Choose or drop a source image";
-  $("#upload-preview").hidden = true; $("#upload-zone").hidden = false; updateGenerate();
-});
-function renderReferences() {
-  const list = $("#reference-list");
-  list.replaceChildren(...state.references.map(reference => {
-    const item = element("div", undefined, "reference-item");
-    const image = document.createElement("img");
-    image.src = reference.url; image.alt = reference.name;
-    const remove = element("button", "×");
-    remove.type = "button"; remove.setAttribute("aria-label", `Remove ${reference.name}`);
-    remove.addEventListener("click", () => {
-      state.references = state.references.filter(entry => entry.id !== reference.id);
-      renderReferences(); updateGenerate();
-    });
-    const label = element("small", reference.name); label.title = reference.name;
-    item.append(image, remove, label);
-    return item;
-  }));
-  list.hidden = state.references.length === 0;
-}
-async function addReferenceFiles(files) {
-  const incoming = Array.from(files || []);
-  if (!incoming.length || state.referenceUploading) return;
-  const available = 4 - state.references.length;
-  if (available <= 0) return toast("You can add up to 4 reference images.", true);
-  if (incoming.length > available) toast(`Only ${available} more reference image(s) can be added.`, true);
-  const selected = incoming.slice(0, available);
-  const sequence = referenceRequest;
-  state.referenceUploading = true; $("#reference-files").disabled = true; updateGenerate();
-  try {
-    for (const file of selected) {
-      if (sequence !== referenceRequest) break;
-      if (file.size > 20 * 1024 * 1024) { toast(`Skipped ${file.name}: images must be under 20 MB.`, true); continue; }
-      $("#references-zone strong").textContent = `Uploading ${file.name}…`;
-      const result = await api("/api/uploads", {method: "POST", body: file, headers: {"Content-Type": file.type || "application/octet-stream"}});
-      if (sequence !== referenceRequest) break;
-      state.references.push({id: result.id, url: result.url, name: file.name, width: result.width, height: result.height});
-      renderReferences();
-    }
-  } catch (error) { if (sequence === referenceRequest) toast(error.message, true); }
-  finally {
-    if (sequence === referenceRequest) {
-      state.referenceUploading = false;
-      $("#reference-files").disabled = false;
-      $("#reference-files").value = "";
-      $("#references-zone strong").textContent = "Choose or drop reference images";
-      updateGenerate();
-    }
-  }
-}
-$("#reference-files").addEventListener("change", event => {
+$("#images-file").addEventListener("change", event => {
   const files = Array.from(event.target.files || []);
   event.target.value = "";
-  addReferenceFiles(files);
+  addImages(files);
 });
 function clearVideoSelection() {
   videoRequest++;
@@ -417,16 +432,17 @@ $("#video-url").addEventListener("input", () => {
   updateGenerate();
 });
 $("#create-form").addEventListener("submit", async event => {
-  event.preventDefault(); if (state.sending) return;
+  event.preventDefault(); if ($("#generate").disabled) return;
+  const mode = requestMode();
   state.sending = true; updateGenerate();
   try {
     const job = await api("/api/jobs", {method: "POST", body: JSON.stringify({
-      provider: $("#provider").value, model: $("#model").value, mode: state.mode,
+      provider: $("#provider").value, model: $("#model").value, mode,
       prompt: $("#prompt").value, duration: Number($("#duration").value),
       resolution: $("#resolution").value, aspect_ratio: $("#aspect").value,
       audio: $("#audio").value,
-      image_id: state.mode === "image" ? state.image : null,
-      image_ids: state.mode === "references" ? state.references.map(item => item.id) : [],
+      image_id: mode === "image" ? state.images[0].id : null,
+      image_ids: mode === "references" ? state.images.map(item => item.id) : [],
       video_id: state.mode === "video" ? state.video : null,
       video_url: state.mode === "video" && !state.video ? $("#video-url").value.trim() : null,
       task: state.mode === "video" ? ($("#task").value || "generate") : "generate"
@@ -459,6 +475,7 @@ function actionsFor(job, includePreview = false) {
   return row;
 }
 function clearPreview() {
+  updateOptionControls();
   $("#result-video").pause(); $("#result-video").removeAttribute("src"); $("#result-video").load();
   $("#result-video").hidden = true; $("#preview-empty").hidden = false; $("#job-info").hidden = true;
   $("#preview-tip").hidden = false; $("#preview-badge").textContent = "READY WHEN YOU ARE";
@@ -477,9 +494,10 @@ function showJob(job) {
   const video = $("#result-video");
   if (job.has_video) {
     const src = `/api/jobs/${job.id}/video`;
-    if (video.getAttribute("src") !== src) video.src = src;
+    if (video.getAttribute("src") !== src) { previewAspect(job.params.aspect_ratio); video.src = src; }
     video.hidden = false; $("#preview-empty").hidden = true;
   } else {
+    previewAspect(job.params.preview_aspect || job.params.aspect_ratio);
     if (video.hasAttribute("src")) { video.pause(); video.removeAttribute("src"); video.load(); }
     video.hidden = true; $("#preview-empty").hidden = false;
     $("#preview-empty h2").textContent = ["failed", "interrupted"].includes(job.state) ? "This scene needs attention." : "Your scene is on its way.";
@@ -567,15 +585,13 @@ function renderKeys() {
   }));
 }
 function resetUploads() {
-  uploadRequest++; referenceRequest++; videoRequest++;
-  state.image = null; state.references = [];
-  state.referenceUploading = false;
-  $("#image-file").value = ""; $("#image-file").disabled = false;
-  $("#source-preview").removeAttribute("src"); $("#upload-preview").hidden = true;
-  $("#upload-zone").hidden = false; $("#upload-zone strong").textContent = "Choose or drop a source image";
-  $("#reference-files").value = ""; $("#reference-files").disabled = false;
-  $("#references-zone strong").textContent = "Choose or drop reference images";
-  renderReferences();
+  uploadRequest++; videoRequest++;
+  state.images = [];
+  state.imageUploading = false;
+  $("#images-file").value = ""; $("#images-file").disabled = false;
+  $("#as-reference").checked = false;
+  $("#images-zone strong").textContent = "Choose or drop images";
+  renderImages();
   $("#video-url").value = "";
   clearVideoSelection();
   updateGenerate();

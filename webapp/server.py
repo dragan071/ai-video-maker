@@ -299,11 +299,17 @@ def create_app(data_dir: Path | None = None, *, start_worker: bool = True,
             params["video_id"] = None
             params["video_url"] = None
             params["task"] = "generate"
-        catalog.validate(params)
+        model = catalog.validate(params)
         if mode == "image":
             upload = store.upload(user["id"], params["image_id"]) if params["image_id"] else None
             if not upload or not upload["mime"].startswith("image/"):
                 raise ValueError("Upload a source image first.")
+            if model.get("automatic_aspect"):
+                try:
+                    with Image.open(store.root / "uploads" / upload["filename"]) as source:
+                        params["preview_aspect"] = f"{source.width}:{source.height}"
+                except OSError:
+                    raise ValueError("Upload the source image again.") from None
         elif mode == "references":
             if not params["image_ids"]:
                 raise ValueError("Upload between 1 and 4 reference images.")

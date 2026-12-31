@@ -308,7 +308,10 @@ class WebStudioTests(unittest.TestCase):
             upload = self.api("POST", "/api/uploads", content=make_image(),
                               headers={"Content-Type": "image/png"}).json()
             payload["image_id"] = upload["id"]
-            self.assertEqual(self.api("POST", "/api/jobs", json=payload).status_code, 202)
+            response = self.api("POST", "/api/jobs", json=payload)
+            self.assertEqual(response.status_code, 202)
+            self.assertEqual(response.json()["params"]["preview_aspect"],
+                             f'{upload["width"]}:{upload["height"]}')
             payload["image_id"] = "f" * 32
             self.assertEqual(self.api("POST", "/api/jobs", json=payload).status_code, 400)
 

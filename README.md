@@ -77,8 +77,7 @@ sudo firewall-cmd --reload
    - **Google / Gemini:** [Google AI Studio](https://aistudio.google.com/apikey)
 2. Go to **Create** and choose a mode:
    - **Text → video**: write a prompt.
-   - **Image → video**: upload one image and describe how it should move. PNG, JPEG and WebP files up to 20 MB are accepted; uploaded images are re-encoded to PNG and metadata such as EXIF/GPS is removed.
-   - **Reference images**: add up to four images that guide character, style or composition, then prompt the scene. Available on OpenRouter models that advertise image input.
+   - **Images → video**: choose or drop one image for the first frame. On supported OpenRouter models, you can use it as a reference instead. Adding more images (up to four total) automatically uses all of them as references for character, style or composition. Dropping images on the text form also opens this tab. PNG, JPEG and WebP files up to 20 MB each are accepted; uploads are re-encoded to PNG and metadata such as EXIF/GPS is removed.
    - **Video → video**: upload a clip or paste a public HTTPS video URL, then choose **Generate / reference**, **Edit video** or **Extend video** depending on the model. Local uploads accept MP4 or WebM up to 50 MB. Because OpenRouter accepts base64 video data URLs only for Gemini Omni models, local video upload is offered for those models; other video-capable OpenRouter models need a publicly accessible HTTPS video URL.
 3. Choose the provider, model, duration, resolution, aspect ratio and audio option. Choices follow the selected model's capabilities. **Reference images** and **Video → video** are currently OpenRouter only; direct xAI/Grok and Google/Gemini remain text and single-image modes. OpenRouter model capabilities are loaded from OpenRouter and cached; **Refresh OpenRouter models** in Settings updates the catalog.
 4. Press **Generate video**. You can close the tab or lock your phone; the server keeps working while it is running.
