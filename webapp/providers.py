@@ -16,6 +16,7 @@ from google_api import GOOGLE_ASPECT_RATIOS, GOOGLE_VIDEO_MODELS
 from grok_api import ASPECT_RATIOS, VIDEO_MODELS, GrokVideoClient
 from image_input import encode_image
 from webapp.media import validate_video
+from webapp.pricing import video_base_label
 
 
 GROK_ORIGIN = "https://api.grok.com"
@@ -182,9 +183,18 @@ class Catalog:
                     model["modes"].append("video")
                     model.update(tasks=["edit", "extend"], video_upload=True)
             return {"models": models, "stale": False}
+        def response(models, stale):
+            decorated = []
+            for model in models:
+                entry = dict(model)
+                label = video_base_label(entry.get("rates"))
+                if label:
+                    entry["price_label"] = label
+                decorated.append(entry)
+            return {"models": decorated, "stale": stale, "checked": self.fetched}
         with self.lock:
             if not refresh and self.cached and time.time() - self.fetched < 3600:
-                return {"models": self.cached, "stale": False}
+                return response(self.cached, False)
             try:
                 result = request_json("GET", self.origin + "/api/v1/videos/models")
                 raw_models = result.get("data")
@@ -297,10 +307,10 @@ class Catalog:
                     "fetched": self.fetched, "models": self.cached
                 }))
                 temporary.replace(self.path)
-                return {"models": self.cached, "stale": False}
+                return response(self.cached, False)
             except (ProviderError, OSError, TypeError, ValueError, AttributeError):
                 if self.cached:
-                    return {"models": self.cached, "stale": True}
+                    return response(self.cached, True)
                 raise ProviderError("Could not load OpenRouter models. Check the server's internet connection.") from None
 
     def validate(self, params: dict):

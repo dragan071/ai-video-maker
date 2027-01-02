@@ -2,12 +2,16 @@
 
 import base64
 import io
+import json
+import math
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 
 from PIL import Image, ImageOps
 
+from webapp.pricing import image_base_label, image_prices
 from webapp.providers import GOOGLE_ORIGIN, GROK_ORIGIN, ProviderError, request_json
 
 
@@ -21,7 +25,7 @@ def image_model(model_id, name, minimum, maximum, aspects, resolutions):
     if maximum:
         modes.append("image")
     return {"id": model_id, "name": name, "modes": modes,
-            "min_references": minimum, "max_references": min(4, maximum),
+            "min_references": minimum, "max_references": min(maximum, 4),
             "aspects": aspects or ["default"], "resolutions": resolutions or ["default"]}
 
 
@@ -53,11 +57,80 @@ def router_models(data):
 
 
 class ImageCatalog:
-    def __init__(self, origin):
+    def __init__(self, origin, root: Path | None = None):
         self.origin = origin
         self.lock = threading.Lock()
         self.cached = []
         self.expires = 0
+        # Per-model price snapshots keep an old checked time when only some endpoints fail.
+        self.prices: dict = {}
+        self.price_time = 0.0
+        self.price_path = root / "image-prices.json" if root else None
+        try:
+            saved = json.loads(self.price_path.read_text()) if self.price_path else {}
+            if saved.get("origin") == origin and isinstance(saved.get("prices"), dict):
+                for model_id, entry in saved["prices"].items():
+                    if (isinstance(entry, dict) and isinstance(entry.get("routes"), list)
+                            and isinstance(entry.get("checked"), (int, float))):
+                        self.prices[model_id] = entry
+                times = [entry["checked"] for entry in self.prices.values()]
+                self.price_time = max(times, default=0.0)
+        except (OSError, ValueError, TypeError):
+            pass
+
+    def _decorated(self, models):
+        for model in models:
+            entry = self.prices.get(model["id"])
+            if entry:
+                model["price"] = {"routes": entry["routes"]}
+                model["price_checked"] = entry["checked"]
+                label = image_base_label(model["price"], model.get("resolutions"))
+                if label:
+                    model["price_label"] = label
+        return models
+
+    def _refresh_prices(self, models):
+        def load(model):
+            model_id = model["id"]
+            # IDs are only taken from the catalog and must be safe URL path segments.
+            parts = model_id.split("/")
+            if len(parts) != 2 or not all(part and part.replace("-", "").replace("_", "").replace(".", "").isalnum()
+                                           for part in parts):
+                return model_id, None
+            try:
+                data = request_json("GET", self.origin + "/api/v1/images/models/" +
+                                    "/".join(parts) + "/endpoints", timeout=12)
+                return model_id, image_prices(data)
+            except (ProviderError, TypeError, ValueError):
+                return model_id, None
+
+        updated = {}
+        checked = 0
+        now = time.time()
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            for future in as_completed([pool.submit(load, model) for model in models]):
+                model_id, price = future.result()
+                if price:
+                    updated[model_id] = {"routes": price["routes"], "checked": now}
+                checked += 1
+        if updated:
+            self.prices.update(updated)
+            times = [entry["checked"] for entry in self.prices.values()]
+            self.price_time = max(times, default=0.0)
+            if self.price_path:
+                temporary = self.price_path.with_suffix(".tmp")
+                temporary.write_text(json.dumps({"origin": self.origin,
+                                                 "checked": self.price_time, "prices": self.prices}))
+                temporary.replace(self.price_path)
+        return checked
+
+    def _response(self, models, *, stale=False, checked_count=0):
+        self._decorated(models)
+        return {"models": models, "stale": stale,
+                "checked": self.price_time,
+                "price_stale": bool(self.price_time) and time.time() - self.price_time > 3600,
+                "prices_available": sum(1 for model in models if model.get("price")),
+                "prices_requested": checked_count}
 
     def get(self, provider, refresh=False):
         if provider == "google":
@@ -69,6 +142,7 @@ class ImageCatalog:
             return {"models": [image_model("grok-imagine-image-2.0", "Grok Imagine Image 2.0",
                                            0, 1, RATIOS, ["1K", "2K"])]}
         with self.lock:
+            refreshed_prices = 0
             if refresh or time.monotonic() >= self.expires:
                 try:
                     data = request_json("GET", self.origin + "/api/v1/images/models")
@@ -77,11 +151,13 @@ class ImageCatalog:
                         raise ValueError
                 except (ProviderError, ValueError, KeyError, TypeError, AttributeError):
                     if self.cached:
-                        return {"models": self.cached, "stale": True}
+                        return self._response(self.cached, stale=True)
                     raise ProviderError("Could not load OpenRouter image models.") from None
                 self.cached = models
                 self.expires = time.monotonic() + 3600
-            return {"models": self.cached}
+            if refresh:
+                refreshed_prices = self._refresh_prices(self.cached)
+            return self._response(self.cached, checked_count=refreshed_prices)
 
     def validate(self, params):
         models = self.get(params["provider"])["models"]
@@ -97,7 +173,15 @@ class ImageCatalog:
         return model
 
 
-def generate_image(params, paths, key, origin):
+def _provider_cost(result: dict) -> float | None:
+    usage = result.get("usage")
+    value = usage.get("cost") if isinstance(usage, dict) else None
+    if type(value) not in (float, int) or not math.isfinite(value) or not 0 <= value < 1_000_000:
+        return None
+    return float(value)
+
+
+def generate_image_result(params, paths, key, origin):
     provider = params["provider"]
     images = [base64.b64encode(path.read_bytes()).decode("ascii") for path in paths]
     options = {k: params[k] for k in ("resolution", "aspect_ratio") if params[k] != "default"}
@@ -131,9 +215,14 @@ def generate_image(params, paths, key, origin):
     if not isinstance(encoded, str) or not encoded or len(encoded) > 64 * 1024 * 1024:
         raise ProviderError("No usable image was returned. Check the prompt and provider dashboard.")
     try:
-        return base64.b64decode(encoded, validate=True)
+        raw = base64.b64decode(encoded, validate=True)
     except ValueError:
         raise ProviderError("The provider returned unreadable image data.") from None
+    return raw, (_provider_cost(result) if provider == "openrouter" else None)
+
+
+def generate_image(params, paths, key, origin):
+    return generate_image_result(params, paths, key, origin)[0]
 
 
 def publish_image(raw: bytes, target: Path):

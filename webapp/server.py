@@ -6,6 +6,7 @@ import io
 import os
 import secrets
 import socket
+import time
 import uuid
 import warnings
 from contextlib import asynccontextmanager
@@ -26,6 +27,7 @@ from starlette.middleware.trustedhost import TrustedHostMiddleware
 from webapp.jobs import Worker
 from webapp.images import ImageCatalog
 from webapp.media import clip_seconds, is_webm, normalize_audio, trim_video, validate_grok_clip, validate_video
+from webapp.pricing import image_price, video_price
 from webapp.providers import Catalog, ProviderError, Providers
 from webapp.storage import DuplicateJob, Store
 
@@ -101,6 +103,20 @@ class ImageGeneration(Submission):
     resolution: str = Field(min_length=1, max_length=20)
     aspect_ratio: str = Field(min_length=1, max_length=20)
     image_ids: list[UploadId] = Field(default_factory=list, max_length=4)
+
+
+class PriceQuery(Body):
+    output: Literal["image", "video"]
+    provider: Provider
+    model: str = Field(min_length=1, max_length=150)
+    resolution: str = Field(min_length=1, max_length=20)
+    duration: int = Field(default=8, ge=1, le=300, strict=True)
+    audio: Literal["auto", "on", "off"] = "auto"
+    task: Literal["generate", "edit", "extend"] = "generate"
+    image_count: int = Field(default=0, ge=0, le=4, strict=True)
+    video: bool = False
+    audio_reference: bool = False
+    video_seconds: float | None = Field(default=None, ge=0, le=3600, allow_inf_nan=False)
 
 
 def save_image(store: Store, user_id: str, content: bytes, *, library_copy=False):
@@ -209,7 +225,7 @@ def create_app(data_dir: Path | None = None, *, start_worker: bool = True,
     workspace = {"id": local_id, "username": "Local workspace", "csrf": csrf}
     providers = providers or Providers(os.environ.get("OPENROUTER_API_ORIGIN", "https://openrouter.ai"))
     catalog = Catalog(store.root, providers.origin)
-    image_catalog = ImageCatalog(providers.origin)
+    image_catalog = ImageCatalog(providers.origin, store.root)
     worker = Worker(store, providers)
 
     @asynccontextmanager
@@ -323,6 +339,45 @@ def create_app(data_dir: Path | None = None, *, start_worker: bool = True,
     @app.get("/api/images/models/{provider}")
     def image_models(provider: Provider, refresh: bool = False, user=Depends(current_user)):
         return image_catalog.get(provider, refresh)
+
+    def price_stale(checked) -> bool:
+        return bool(checked) and time.time() - checked > 3600
+
+    @app.post("/api/estimate")
+    def estimate(body: PriceQuery, user=Depends(current_user)):
+        if body.provider != "openrouter":
+            return {"available": False, "checked": None,
+                    "reason": "Price unavailable for this provider. Check the provider's dashboard."}
+        if body.output == "image":
+            catalog_result = image_catalog.get("openrouter")
+            model = next((m for m in catalog_result["models"] if m["id"] == body.model), None)
+            if not model:
+                raise ValueError("Choose a supported image model.")
+            checked = model.get("price_checked")
+            price = image_price(model.get("price"), body.resolution, body.image_count)
+            if not price:
+                return {"available": False, "checked": checked,
+                        "reason": "Price unavailable for these settings."}
+            return {"available": True, **price, "checked": checked,
+                    "stale": price_stale(checked), "source": "OpenRouter list rates"}
+        catalog_result = catalog.get("openrouter")
+        model = next((m for m in catalog_result["models"] if m["id"] == body.model), None)
+        if not model:
+            raise ValueError("Choose a supported video model.")
+        rates = model.get("rates") or {}
+        checked = catalog_result.get("checked")
+        price = video_price(
+            rates, seconds=body.duration, resolution=body.resolution, audio=body.audio,
+            image_count=body.image_count, video=body.video, model_id=model["id"],
+            audio_reference=body.audio_reference, task=body.task,
+            video_seconds=body.video_seconds)
+        if not price:
+            reason = ("This model uses token-based pricing, so a fixed estimate is not available."
+                      if any(str(key).startswith("video_tokens") for key in rates)
+                      else "Price unavailable for these settings.")
+            return {"available": False, "checked": checked, "reason": reason}
+        return {"available": True, **price, "checked": checked,
+                "stale": price_stale(checked), "source": "OpenRouter list rates"}
 
     def check_images(user_id, ids, model):
         total = 0

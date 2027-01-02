@@ -20,7 +20,8 @@ from fastapi.testclient import TestClient
 from PIL import Image
 
 from webapp.providers import Catalog, ProviderError, Providers
-from webapp.images import generate_image, router_models
+from webapp.images import ImageCatalog, generate_image, router_models
+from webapp.pricing import image_base_label, image_price, image_prices, video_base_label, video_price
 from webapp.media import validate_grok_clip
 from webapp.server import create_app
 from webapp.storage import Store
@@ -1099,6 +1100,86 @@ class WebStudioTests(unittest.TestCase):
         self.assertTrue(all("secret" not in json.dumps(job) for job in jobs))
 
 
+    def test_estimate_endpoint_and_image_price_refresh(self):
+        payload = catalog_payload()
+        for item in payload["data"]:
+            if item["id"] == "x-ai/grok-imagine-video-1.5-lite":
+                item["pricing_skus"] = {"cents_per_video_output_second_720p": "3",
+                                        "cents_per_image_input": "1"}
+        with patch("webapp.providers.request_json", return_value=payload):
+            result = self.api("POST", "/api/estimate", json={
+                "output": "video", "provider": "openrouter",
+                "model": "x-ai/grok-imagine-video-1.5-lite", "resolution": "720p",
+                "duration": 8, "image_count": 2,
+            }).json()
+        self.assertTrue(result["available"])
+        self.assertAlmostEqual(result["usd"], 0.26)
+        self.assertEqual(result["source"], "OpenRouter list rates")
+        self.assertIsInstance(result["checked"], float)
+        models = {m["id"]: m for m in self.client.get("/api/models/openrouter").json()["models"]}
+        self.assertEqual(models["x-ai/grok-imagine-video-1.5-lite"]["price_label"], "from $0.03/s")
+        direct = self.api("POST", "/api/estimate", json={
+            "output": "video", "provider": "grok", "model": "grok-imagine-video-1.5-lite",
+            "resolution": "720p", "duration": 8,
+        }).json()
+        self.assertFalse(direct["available"])
+        self.assertIn("unavailable", direct["reason"].lower())
+        self.assertEqual(self.api("POST", "/api/estimate", json={
+            "output": "video", "provider": "openrouter", "model": "missing/model", "resolution": "720p",
+        }).status_code, 400)
+
+        image_data = {"data": [{
+            "id": "vendor/image", "name": "Vendor Image",
+            "architecture": {"input_modalities": ["text", "image"]},
+            "supported_parameters": {
+                "input_references": {"min": 0, "max": 4},
+                "resolution": {"values": ["1K", "2K"]},
+                "aspect_ratio": {"values": ["1:1"]},
+            }}]}
+        endpoint = {"endpoints": [{"provider_name": "Vendor", "pricing": [
+            {"billable": "output_image", "unit": "image", "cost_usd": 0.04, "variant": "low_1k"},
+            {"billable": "output_image", "unit": "image", "cost_usd": 0.06, "variant": "medium_1k"},
+            {"billable": "output_image", "unit": "image", "cost_usd": 0.08, "variant": "low_2k"},
+            {"billable": "input_image", "unit": "image", "cost_usd": 0.01},
+        ]}]}
+
+        def fake_request(method, url, *args, **kwargs):
+            return image_data if url.endswith("/api/v1/images/models") else endpoint
+
+        with patch("webapp.images.request_json", side_effect=fake_request):
+            refreshed = self.client.get("/api/images/models/openrouter?refresh=true").json()
+        self.assertEqual(refreshed["prices_available"], 1)
+        self.assertEqual(refreshed["models"][0]["price_label"], "from $0.04/image")
+        image_estimate = self.api("POST", "/api/estimate", json={
+            "output": "image", "provider": "openrouter", "model": "vendor/image",
+            "resolution": "1K", "image_count": 2,
+        }).json()
+        self.assertTrue(image_estimate["available"])
+        self.assertAlmostEqual(image_estimate["usd"], 0.06)
+        self.assertTrue(image_estimate["starting"])
+        # Saved prices survive a server restart with the same origin.
+        reloaded = ImageCatalog("https://openrouter.ai", self.store.root)
+        self.assertIn("vendor/image", reloaded.prices)
+        # A failed price refresh keeps the old checked timestamp instead of marking it fresh.
+        old_checked = reloaded.prices["vendor/image"]["checked"]
+
+        def failed_prices(method, url, *args, **kwargs):
+            if url.endswith("/api/v1/images/models"):
+                return image_data
+            raise ProviderError("offline")
+
+        with patch("webapp.images.request_json", side_effect=failed_prices):
+            stale = self.client.get("/api/images/models/openrouter?refresh=true").json()
+        self.assertEqual(stale["models"][0]["price_checked"], old_checked)
+        self.assertEqual(stale["prices_available"], 1)
+
+    def test_image_provider_cost_is_optional(self):
+        from webapp.images import _provider_cost
+        self.assertEqual(_provider_cost({"usage": {"cost": 0.125}}), 0.125)
+        self.assertIsNone(_provider_cost({"usage": {"cost": "unknown"}}))
+        self.assertIsNone(_provider_cost({"usage": {"cost": -1}}))
+        self.assertIsNone(_provider_cost({}))
+
 class ProvidersTests(unittest.TestCase):
     def test_malformed_catalog_falls_back_to_cache(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -1329,6 +1410,53 @@ class ProvidersTests(unittest.TestCase):
             with self.subTest(uri=uri), patch("webapp.providers.request_json", return_value=response):
                 with self.assertRaises(ProviderError):
                     providers.submit(params, "key", None, "local-job")
+
+    def test_pricing_estimates_from_rates(self):
+        image_catalog = image_prices({"endpoints": [{"provider_name": "Vendor", "pricing": [
+            {"billable": "output_image", "unit": "image", "cost_usd": 0.04, "variant": "low_1k"},
+            {"billable": "output_image", "unit": "image", "cost_usd": 0.06, "variant": "low_2k"},
+            {"billable": "output_image", "unit": "image", "cost_usd": 0.06, "variant": "medium_1k"},
+            {"billable": "output_image", "unit": "image", "cost_usd": 0.08, "variant": "medium_2k"},
+            {"billable": "input_image", "unit": "image", "cost_usd": 0.01},
+            {"billable": "output_image", "unit": "token", "cost_usd": 0.00003},
+        ]}]})
+        self.assertEqual(image_base_label(image_catalog), "from $0.04/image")
+        self.assertEqual(image_price(image_catalog, "1K", 2),
+                         {"usd": 0.06, "provider": "Vendor", "starting": True})
+        self.assertEqual(image_price(image_catalog, "2K", 0),
+                         {"usd": 0.06, "provider": "Vendor", "starting": True})
+        self.assertIsNone(image_prices({"endpoints": [{"provider_name": "Vendor", "pricing": [
+            {"billable": "output_image", "unit": "token", "cost_usd": 0.00003}]}]}))
+
+        heygen = {
+            "duration_seconds_720p": "0.035", "reference_duration_seconds_720p": "0.05",
+            "reference_input_images": "0.04",
+        }
+        self.assertEqual(video_price(heygen, seconds=8, resolution="720p", audio="auto",
+                                     image_count=0, video=False, model_id="heygen/heygen-video-1"),
+                         {"usd": 0.28, "starting": False})
+        self.assertEqual(video_price(heygen, seconds=8, resolution="720p", audio="auto",
+                                     image_count=1, video=False, model_id="heygen/heygen-video-1"),
+                         {"usd": 0.44, "starting": True})
+        self.assertEqual(video_base_label(heygen), "from $0.035/s")
+
+        gemini = {"duration_seconds_with_audio_720p": "0.069504",
+                  "duration_seconds_with_audio": "0.104256"}
+        self.assertEqual(video_price(gemini, seconds=8, resolution="720p", audio="auto",
+                                     image_count=0, video=False, model_id="google/gemini-omni-1.2-flash"),
+                         {"usd": 0.556032, "starting": False})
+        self.assertEqual(video_price(gemini, seconds=8, resolution="1080p", audio="auto",
+                                     image_count=0, video=False, model_id="google/gemini-omni-1.2-flash"),
+                         {"usd": 0.834048, "starting": False})
+
+        grok = {"cents_per_video_output_second_720p": "3", "cents_per_image_input": "1"}
+        self.assertEqual(video_price(grok, seconds=8, resolution="720p", audio="auto",
+                                     image_count=2, video=False, model_id="x-ai/grok-imagine-video-1.5-lite"),
+                         {"usd": 0.26, "starting": False})
+        tokens = {"video_tokens": "0.0000047", "video_tokens_without_audio": "0.0000047"}
+        self.assertIsNone(video_price(tokens, seconds=8, resolution="720p", audio="auto",
+                                      image_count=0, video=False, model_id="bytedance/seedance-2.6"))
+        self.assertIsNone(video_base_label(tokens))
 
     def fake_download_client(self, responses):
         calls = []

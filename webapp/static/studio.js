@@ -265,7 +265,8 @@ function renderModels(target = null) {
     updateGenerate();
     return;
   }
-  $("#model").replaceChildren(...models.map(model => new Option(model.name, model.id)));
+  $("#model").replaceChildren(...models.map(model => new Option(
+    `${model.name}${model.price_label ? ` · ${model.price_label}` : ""}`, model.id)));
   if (models.some(model => model.id === previous)) $("#model").value = previous;
   else {
     const preferred = (state.mode === "video" ? models.find(model => model.video_upload && model.id.includes("1.2")) || models.find(model => model.video_upload)
@@ -367,6 +368,7 @@ function updateGenerate() {
       && state.images.length >= model.min_references && state.images.length <= model.max_references);
   $("#key-notice").hidden = Boolean(state.keys[provider]);
   $("#generate").disabled = state.sending || state.loading || !model || !state.keys[provider] || !modeReady;
+  scheduleEstimate();
 }
 $$("[data-mode]").forEach(button => button.addEventListener("click", () => {
   if (!button.disabled) setMode(button.dataset.mode);
@@ -792,6 +794,8 @@ function card(job) {
   const modeLabel = job.params.mode === "references" ? "Reference images"
     : job.params.mode === "video" ? `Video · ${job.params.task || "generate"}` : "";
   node.append(top, element("h3", job.params.prompt), element("p", `${modeLabel ? `${modeLabel} · ` : ""}${jobDetails(job)} · ${new Date(job.created * 1000).toLocaleString()}`));
+  if (typeof job.cost === "number")
+    node.append(element("p", `Actual provider cost: $${job.cost.toFixed(3)}`, "job-cost"));
   const model = element("p", job.params.model); model.title = job.params.model; node.append(model, actionsFor(job, true)); return node;
 }
 function empty(title, message) {
@@ -941,7 +945,10 @@ $("#refresh-models").addEventListener("click", async event => {
       api("/api/models/openrouter?refresh=true"), api("/api/images/models/openrouter?refresh=true")
     ]);
     catalogs = null; $("#match-panel").hidden = true;
-    toast(videos.stale || images.stale ? "Using a saved catalog; refresh later." : `${videos.models.length} video and ${images.models.length} image models refreshed.`);
+    const videoPriced = videos.models.filter(model => model.price_label).length;
+    toast(videos.stale || images.stale
+      ? "Using the saved catalog and prices from earlier. Refresh again later."
+      : `${videos.models.length} video and ${images.models.length} image models refreshed · prices checked for ${videoPriced} video and ${images.prices_available || 0} image models.`);
     if ($("#provider").value === "openrouter") await loadModels();
   }
   catch(error) { toast(error.message, true); }

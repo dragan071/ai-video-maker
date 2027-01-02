@@ -127,18 +127,60 @@ function syncAdvanced(model) {
   $("#seed").parentElement.hidden = $("#seed").disabled = !video || !model.seed;
   $("#enhance").parentElement.hidden = $("#enhance").disabled = !video || !model.enhancement;
   $("#favorite-model").textContent = favorites.has(`${$("#provider").value}:${model.id}`) ? "★ Remove favorite" : "☆ Add favorite";
-  const estimate = $("#estimate");
-  estimate.hidden = true;
-  if (video && model.id === "heygen/heygen-video-1") {
-    const refs = inputs.video || inputs.track || videoMode(model) === "references";
-    const rate = Number(model.rates?.[`${refs ? "reference_" : ""}duration_seconds_${$("#resolution").value.toLowerCase()}`]);
-    const imageRate = Number(model.rates?.reference_input_images || 0);
-    if (rate > 0) {
-      const cost = rate * Number($("#duration").value) + (refs && inputs.images ? state.images.length * imageRate : 0);
-      estimate.textContent = `Estimated cost: $${cost.toFixed(2)} · OpenRouter list rates. Final charges may differ.`;
-      estimate.hidden = false;
-    }
+}
+let estimateTimer, estimateSequence = 0, lastEstimateKey = "";
+function estimateAmount(value) {
+  if (value >= 1) return `$${value.toFixed(2)}`;
+  if (value >= 0.01) return `$${value.toFixed(3)}`;
+  return `$${value.toFixed(4)}`;
+}
+function estimatePayload() {
+  const model = currentModel();
+  if (!model) return null;
+  const provider = $("#provider").value;
+  if (state.output === "image") {
+    return {output:"image", provider, model:model.id, resolution:$("#resolution").value,
+      image_count:state.mode === "image" ? state.images.length : 0};
   }
+  return {output:"video", provider, model:model.id, resolution:$("#resolution").value,
+    duration:Number($("#duration").value) || 0, audio:$("#audio").value,
+    task:inputs.video ? $("#task").value : "generate",
+    image_count:inputs.images ? state.images.length : 0,
+    video:!!inputs.video, audio_reference:!!inputs.track,
+    video_seconds:inputs.video && $("#video-kind").value === "file" ? state.clip?.seconds ?? null : null};
+}
+function estimateSource(result, prefix) {
+  if (!result.checked) return `${prefix}.`;
+  const when = new Date(result.checked * 1000).toLocaleString([], {month:"short", day:"numeric", hour:"2-digit", minute:"2-digit"});
+  return result.stale ? `${prefix}; saved rates from ${when}. Refresh to update.` : `${prefix}, checked ${when}.`;
+}
+function scheduleEstimate() {
+  const estimate = $("#estimate");
+  const payload = estimatePayload();
+  if (!payload) { estimate.hidden = true; lastEstimateKey = ""; return; }
+  const key = JSON.stringify(payload);
+  if (key === lastEstimateKey) return;
+  lastEstimateKey = key;
+  clearTimeout(estimateTimer);
+  const sequence = ++estimateSequence;
+  estimate.hidden = false;
+  estimate.textContent = "Checking price…";
+  estimateTimer = setTimeout(async () => {
+    try {
+      const result = await api("/api/estimate", {method:"POST", body:JSON.stringify(payload)});
+      if (sequence !== estimateSequence) return;
+      if (!result.available) {
+        estimate.textContent = `${result.reason || "Price unavailable for these settings."}${result.checked
+          ? ` Last checked ${new Date(result.checked * 1000).toLocaleString([], {month:"short", day:"numeric", hour:"2-digit", minute:"2-digit"})}.` : ""}`;
+        return;
+      }
+      estimate.textContent = `${result.starting ? "Estimated from" : "Estimated cost"}: ${estimateAmount(result.usd)} · ${estimateSource(result, result.source || "OpenRouter list rates")} Final charges may differ.`;
+    } catch {
+      if (sequence !== estimateSequence) return;
+      lastEstimateKey = "";
+      estimate.textContent = "Price check unavailable. You can still generate; final charges may differ.";
+    }
+  }, 180);
 }
 function advancedPayload() {
   return {
@@ -167,7 +209,7 @@ function renderMatches() {
     !incompatibility(model, provider, settings));
   list.replaceChildren(...matches.map(({provider,model}) => {
     const star = favorites.has(`${provider}:${model.id}`) ? "★ " : "";
-    const label = `${star}${providerNames[provider]}${provider === "openrouter" ? "" : " direct"} · ${model.name}${state.keys[provider] ? "" : " · Key needed"}`;
+    const label = `${star}${providerNames[provider]}${provider === "openrouter" ? "" : " direct"} · ${model.name}${model.price_label ? ` · ${model.price_label}` : ""}${state.keys[provider] ? "" : " · Key needed"}`;
     return action(label, async () => {
       $("#match-panel").hidden = true;
       $("#provider").value = provider;

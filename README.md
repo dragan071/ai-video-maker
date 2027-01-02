@@ -19,6 +19,7 @@ This repository contains one interface: a responsive **local web studio** for yo
 - up to four active jobs in the shared workspace
 - restart recovery resumes requests that already have a saved provider ID
 - **Clear library** in Settings removes jobs, generated images and videos, and uploads, optionally including saved keys
+- **OpenRouter price estimates** refreshed from the public catalog, shown with models and before generation, plus the provider-reported cost in Library and preview
 - MP4 validation before a video is offered for playback or download
 
 > **No-login shared workspace:** this edition has no accounts. Anyone who can open the studio on your LAN shares the same API keys, credit and video library. Use it only on a trusted network. Add a firewall rule only for the network you trust.
@@ -87,7 +88,7 @@ sudo firewall-cmd --reload
    - **Video**: choose a local clip up to 50 MB or paste a public HTTPS URL. Use **Generate / reference**, **Edit** or **Extend**. For example, combine a character image and a 2-second MP4, then choose **Find compatible models** and Gemini Omni 1.2. Describe what to preserve from the image and what to follow from the video. Reference guidance does not guarantee exact motion or identity transfer.
    - **Audio**: use a public HTTPS URL or upload up to 20 MB of audio for HeyGen Video. FFmpeg with `libmp3lame` converts uploads to MP3 for preview and submission. The audio reference is separate from the generated audio toggle. Combined uploaded media is capped at 70 MB per job.
    - **Trim video**: preview a selection and choose **Apply trim** to make a new H.264 MP4 on the server using FFmpeg with libx264 and AAC. The excerpt must be 0.1–300 seconds and at most 50 MB. **Restore original** restores the initial upload. **Use current frame as an image** and **Extract frame** capture a decoded frame from the player.
-3. Search by model name or ID and select a compatible model. **Refresh OpenRouter models** in Settings updates both catalogs. Image inputs are limited to 20 MB each and 32 MB combined after conversion to PNG. Image edits also check any dimension limits advertised by the model.
+3. Search by model name or ID and select a compatible model. Model menus show an OpenRouter base rate when a public per-image or per-second price is available. Before submission, the studio requests an estimate for the selected model and settings; reference images, audio, duration and resolution are included where the catalog prices them. Models with token-based pricing or direct Grok/Gemini connections show **Price unavailable** instead of a guessed amount. Final provider charges can differ. **Refresh models & prices** in Settings reloads both OpenRouter catalogs and public price endpoints without starting a generation or spending credit. Failed refreshes keep the last saved catalog and per-model checked time. Image inputs are limited to 20 MB each and 32 MB combined after conversion to PNG. Image edits also check any dimension limits advertised by the model.
 4. Submit the job. You can close the tab or lock your phone; the server keeps working while it is running. All operations share the four-active-job limit. The studio asks for confirmation before submitting the same settings, prompt and source IDs again within 30 seconds. A retry using the same request ID returns the existing job while it is in the library.
 5. View or download the result in **Create** or **Library**. Images are saved as PNG (up to 25 megapixels), with JPEG and WebP export. Use **Resume** when a failed video request has a recoverable provider job. Image requests return inline results without resumable IDs. If the server stops mid-request, check provider billing before trying again.
 6. Search and page through all jobs in **Library**. Use **Fullscreen** in the preview, or choose **Animate image** to prepare a new image-to-video job from a completed image. It only uses provider credit when submitted.
@@ -100,6 +101,7 @@ sudo firewall-cmd --reload
 | Route | Supported video inputs in this studio |
 | --- | --- |
 | OpenRouter · HeyGen Video | Up to four reference images, a public HTTPS video and a local or linked audio track. First frame separately. Optional seed and prompt enhancement. Estimated USD cost uses catalog rates and is indicative only. |
+| OpenRouter · pricing | Base rates come from `pricing_skus` for video and per-model `/endpoints` pricing for images. Token-based video/image prices are not converted into fixed totals. Actual OpenRouter video cost from `usage.cost` and image `usage.cost` is stored when returned. |
 | OpenRouter · Gemini Omni | Local MP4/WebM or public video link. Omni 1.2 also supports image references with a video for generation. |
 | OpenRouter · other models | Model-specific frames, images and public URLs. Mixed inputs are enabled selectively, including compatible Seedance models. Local clips are never published automatically. |
 | Google direct · Gemini Omni 1.2 | Local MP4 with optional reference images. Reference clip up to 3 seconds, edit/extend source up to 15 seconds. Two-frame output and extensions up to 10 seconds. Regional restrictions may apply. No audio references. |
@@ -115,7 +117,8 @@ Runtime data lives in `data/` inside the project by default and is ignored by Gi
 data/
   studio.sqlite3      local workspace, encrypted provider keys, uploads and job history
   secret.key          encryption key for saved provider keys
-  model-catalog.json  cached OpenRouter model capabilities
+  model-catalog.json  cached OpenRouter model capabilities and video rates
+  image-prices.json   cached OpenRouter per-model image price routes and checked times
   uploads/            re-encoded source images and uploaded reference videos
   images/             completed PNG files
   videos/             completed MP4 files

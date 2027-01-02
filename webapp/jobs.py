@@ -9,7 +9,7 @@ import time
 from grok_api import GrokAPIError
 from image_input import ImageInputError
 from webapp.providers import ProviderError
-from webapp.images import generate_image, publish_image
+from webapp.images import generate_image_result, publish_image
 
 
 class Worker:
@@ -73,8 +73,9 @@ class Worker:
                         raise ProviderError("A source image is no longer available.")
                     paths.append(self.store.root / "uploads" / upload["filename"])
                 self.store.update_job(job_id, state="submitting", message="Creating your image")
-                raw = generate_image(params, paths, key, self.providers.origin)
-                self.store.update_job(job_id, state="downloading", message="Saving your image")
+                raw, cost = generate_image_result(params, paths, key, self.providers.origin)
+                self.store.update_job(job_id, state="downloading", message="Saving your image",
+                                      cost=cost)
                 filename = job_id + ".png"
                 publish_image(raw, self.store.root / "images" / filename)
                 self.store.update_job(job_id, state="completed", message="Image ready",
