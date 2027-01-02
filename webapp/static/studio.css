@@ -47,4 +47,27 @@
   .sidebar nav a>span:first-child{display:none}
   .count{max-width:54px;overflow:hidden;text-overflow:ellipsis}
 }
+.source-top,.source-switch{display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:12px}
+.source-top h2{margin:0}
+.source-switch button{flex:1;font-size:12px;background:#fafbf7;border:1px dashed #acbda0;border-radius:9px;color:var(--deep);padding:11px 3px}
+.source-switch button[aria-pressed=true]{background:#e7f1d8;border:1px solid #89a46d;font-weight:600}
+#role-row,.source-kind,#match-tools,#video-advanced,#track-link{margin-bottom:14px}
+#favorite-model{margin-bottom:14px}
+#track-player{width:100%;height:42px}
+#match-panel{padding:8px 12px;border:1px solid var(--line);border-radius:9px}
+#match-panel .check-row{margin:8px 0}
+#match-list{display:grid;max-height:250px;overflow:auto;gap:5px;font-size:12px}
+#match-list button,#media-options button{border:0;text-align:left;background:#f5f7f0;padding:11px;color:var(--ink);border-radius:8px;overflow-wrap:anywhere}
+#match-list button:hover,#media-options button:hover{background:#e7f1d8}
+#compatibility{padding:12px;border-radius:8px;color:#84391f;background:#fff3e8;font-size:12px;margin:16px 0 0}
+#video-advanced{margin-top:16px;font-size:13px}
+#video-advanced summary{cursor:pointer}
+#video-advanced label{margin-top:10px}
+#media-dialog{width:min(92vw,640px);max-height:85dvh;color:var(--ink);border:0;border-radius:16px;padding:22px}
+#media-dialog::backdrop{background:#101a13a8}
+#media-options{display:grid;grid-template-columns:repeat(auto-fill,minmax(125px,1fr));gap:10px}
+#media-options button{display:grid;gap:7px;font-size:12px;align-content:start}
+#media-options img,#media-options video{width:100%;height:90px;object-fit:contain;background:#20362a;border-radius:6px}
+.reference-item button.reorder{position:static;width:100%;border-radius:5px;margin-top:4px;font-size:11px;background:#e7f1d8;color:var(--deep)}
+.reference-item small{font-size:11px}
 @media(prefers-reduced-motion:reduce){*{scroll-behavior:auto!important;transition:none!important}}

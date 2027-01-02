@@ -10,6 +10,7 @@ import subprocess
 import tempfile
 import threading
 import unittest
+import wave
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from unittest.mock import patch
@@ -868,6 +869,109 @@ class WebStudioTests(unittest.TestCase):
         self.assertEqual(response.status_code, 202, response.text)
         self.store.update_job(response.json()["id"], state="completed")
         return response.json()
+
+    def test_heygen_mixed_inputs_survive_queue_and_cleanup(self):
+        self.add_key()
+        models = catalog_payload()
+        models["data"].append({
+            **models["data"][-1], "id": "heygen/heygen-video-1", "seed": True,
+            "supported_tasks": None, "allowed_passthrough_parameters": ["prompt_enhancement"],
+            "input_modalities": [{"type": kind} for kind in ("text", "image", "video", "audio")],
+            "output_modalities": [], "supported_durations": [5]})
+        with patch("webapp.providers.request_json", return_value=models):
+            self.client.get("/api/models/openrouter")
+        image = self.api("POST", "/api/uploads", content=make_image()).json()
+        audio = io.BytesIO()
+        with wave.open(audio, "wb") as wav:
+            wav.setparams((1, 2, 44100, 0, "NONE", ""))
+            wav.writeframes(bytes(44100))
+        track = self.api("POST", "/api/uploads/audio", content=audio.getvalue())
+        self.assertEqual(track.status_code, 201, track.text)
+        track = track.json()
+        self.assertEqual(self.client.get(track["url"]).headers["content-type"], "audio/mpeg")
+        self.assertEqual(self.api("POST", "/api/uploads/audio", content=b"bad").status_code, 400)
+        params = dict(provider="openrouter", model="heygen/heygen-video-1", prompt="Motion", mode="video",
+                      duration=5, resolution="720p", aspect_ratio="16:9", image_ids=[image["id"]],
+                      video_url="https://example.com/clip.mp4?sig=private", audio_id=track["id"],
+                      seed=0, prompt_enhancement="ultraquality")
+        for override in ({"audio_id": image["id"]}, {"audio_url": "https://example.com/a.mp3"},
+                         {"last_image_id": image["id"]}, {"task": "edit"}, {"audio": "off"}):
+            self.assertEqual(self.api("POST", "/api/jobs", json={**params, **override}).status_code, 400)
+        result = self.api("POST", "/api/jobs", json=params)
+        self.assertEqual(result.status_code, 202, result.text)
+        self.assertNotIn("sig=private", result.text)
+        worker = self.app.state.worker
+        with patch.object(worker.providers, "submit", Providers().submit), patch(
+                "webapp.providers.request_json", return_value={"id":"abc","polling_url":"https://openrouter.ai/api/v1/videos/abc"}) as req:
+            worker.process(self.store.claim())
+        payload = req.call_args.args[4]
+        self.assertEqual(payload["seed"], 0)
+        self.assertEqual(payload["provider"]["options"]["heygen"]["prompt_enhancement"], "ultraquality")
+        refs = payload["input_references"]
+        self.assertEqual([r["type"] for r in refs], ["image_url", "video_url", "audio_url"])
+        self.assertEqual(refs[1]["video_url"]["url"], params["video_url"])
+        self.assertTrue(refs[2]["audio_url"]["url"].startswith("data:audio/mpeg;base64,"))
+        self.assertNotIn("frame_images", payload)
+        self.store.delete_job(self.user_id, result.json()["id"])
+        self.assertEqual(self.client.get(track["url"]).status_code, 404)
+        self.assertEqual(self.client.get(image["url"]).status_code, 404)
+
+    def test_direct_gemini_combo_and_grok_rejection(self):
+        self.add_key("google")
+        self.add_key("grok")
+        image = self.api("POST", "/api/uploads", content=make_image()).json()
+        video = self.api("POST", "/api/uploads/videos", content=MP4).json()
+        data = dict(provider="google", model="gemini-omni-1.2-flash", mode="video", prompt="Motion",
+                    image_ids=[image["id"]], video_id=video["id"], resolution="720p", aspect_ratio="16:9", duration=5)
+        for change in ({"provider":"grok","model":"grok-imagine-video","task":"edit"},
+                       {"video_id":None,"video_url":"https://example.com/v.mp4"},
+                       {"audio_url":"https://example.com/a.wav"}, {"task":"extend","duration":12}):
+            self.assertEqual(self.api("POST","/api/jobs",json={**data,**change}).status_code,400)
+        with patch("webapp.server.clip_seconds", return_value=4):
+            self.assertEqual(self.api("POST","/api/jobs",json=data).status_code,400)
+        response = {"status":"completed","steps":[{"type":"model_output","content":[
+            {"type":"video","uri":"https://generativelanguage.googleapis.com/v1beta/files/sample"}]}]}
+        for task in ("generate", "edit", "extend"):
+            result = self.api("POST", "/api/jobs", json={**data, "task":task})
+            self.assertEqual(result.status_code,202,result.text)
+            with patch.object(self.providers,"submit",Providers().submit), patch(
+                    "webapp.providers.request_json",return_value=response) as req:
+                self.app.state.worker.process(self.store.claim())
+            payload = req.call_args.args[4]
+            self.assertEqual([p["type"] for p in payload["input"]], ["video","image","text"])
+            self.assertEqual(payload["generation_config"]["video_config"]["task"],
+                             "reference_to_video" if task=="generate" else task)
+
+    def test_openrouter_frames_grok_references_and_audio_privacy(self):
+        self.add_key()
+        self.add_key("grok")
+        models = catalog_payload()
+        models["data"].append({**models["data"][-1], "id":"bytedance/seedance-2.0",
+                               "input_modalities":[{"type": k} for k in ("text","image","video","audio")]})
+        with patch("webapp.providers.request_json", return_value=models):
+            self.client.get("/api/models/openrouter")
+        first, last = [self.api("POST", "/api/uploads",content=make_image()).json()["id"] for _ in range(2)]
+        params = dict(provider="openrouter",model="google/gemini-omni-1.2-flash",prompt="Test",mode="image",
+                      duration=5,resolution="720p",aspect_ratio="16:9",image_id=first,last_image_id=last)
+        def process(data):
+            result = self.api("POST","/api/jobs",json=data)
+            self.assertEqual(result.status_code,202,result.text)
+            with patch.object(self.providers,"submit",Providers().submit), patch("webapp.providers.request_json",
+                    return_value={"request_id":"a","id":"a","polling_url":"https://openrouter.ai/api/v1/videos/a"}) as req:
+                self.app.state.worker.process(self.store.claim())
+            return req.call_args.args[4]
+        frames = process(params)["frame_images"]
+        self.assertEqual([f["frame_type"] for f in frames], ["first_frame","last_frame"])
+        grok = {**params,"provider":"grok","model":"grok-imagine-video-1.5"}
+        self.assertIn("last_frame",process(grok))
+        refs = {**grok,"mode":"references","image_id":None,"last_image_id":None,"image_ids":[first,last]}
+        self.assertEqual(len(process(refs)["reference_images"]),2)
+        audio = "https://example.com/voice.wav?secret=private-signature"
+        mixed = process({**refs,"provider":"openrouter","model":"bytedance/seedance-2.0","duration":4,"audio_url":audio})
+        self.assertEqual(mixed["input_references"][-1]["audio_url"]["url"],audio)
+        self.assertNotIn("private-signature",self.client.get("/api/library").text)
+        with self.store.db() as db:
+            self.assertFalse(db.execute("SELECT 1 FROM jobs WHERE params LIKE '%private-signature%'").fetchone())
 
     def test_worker_passes_reference_and_video_uploads(self):
         self.add_key()

@@ -236,11 +236,17 @@ class Store:
             params["fingerprint"] = fingerprint
             if params.get("video_url"):
                 params["encrypted_url"] = self.encrypt(params.pop("video_url"))
+            if params.get("audio_url"):
+                params["encrypted_audio"] = self.encrypt(params.pop("audio_url"))
             self._check_capacity(db, user_id)
             for upload_id in self._upload_ids(params):
                 upload = db.execute("SELECT filename,mime FROM uploads WHERE user_id=? AND id=?",
                                     (user_id, upload_id)).fetchone()
                 expected = "video/" if upload_id == params.get("video_id") else "image/"
+                if upload_id == params.get("audio_id"):
+                    expected = "audio/"
+                if expected != "image/" and upload_id in [params.get("image_id"), params.get("last_image_id"), *params.get("image_ids", [])]:
+                    raise ValueError("Each source must have the correct media type.")
                 if (not upload or not upload["mime"].startswith(expected)
                         or not (self.root / "uploads" / upload["filename"]).is_file()):
                     raise ValueError("An upload is no longer available. Upload it again.")
@@ -429,7 +435,7 @@ class Store:
     @staticmethod
     def _upload_ids(params: dict) -> set[str]:
         ids = set()
-        for key in ("image_id", "video_id"):
+        for key in ("image_id", "last_image_id", "video_id", "audio_id"):
             value = params.get(key)
             if isinstance(value, str) and value:
                 ids.add(value)
@@ -517,7 +523,9 @@ class Store:
         remote = job["remote"] or {}
         image = job["params"].get("output") == "image"
         params = {k: v for k, v in job["params"].items()
-                  if k not in ("video_url", "encrypted_url", "request_id", "fingerprint")}
+                  if k not in ("video_url", "encrypted_url", "audio_url", "encrypted_audio", "request_id", "fingerprint")}
+        if job["params"].get("encrypted_audio"):
+            params["has_audio_url"] = True
         return {"params": params, **{k: job[k] for k in (
             "id", "provider", "state", "created", "updated", "progress", "cost"
         )}, "message": re.sub(r"https?://\S+", "[provider URL]", job["message"], flags=re.I),

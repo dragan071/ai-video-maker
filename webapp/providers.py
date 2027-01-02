@@ -23,15 +23,64 @@ GOOGLE_ORIGIN = "https://generativelanguage.googleapis.com"
 OPENROUTER_ORIGINS = (
     "https://openrouter.ai", "https://eu.openrouter.ai", "https://us.openrouter.ai"
 )
-CATALOG_VERSION = 5
+CATALOG_VERSION = 6
 # OpenRouter's /videos/models image roles often describe frame_images only.
 # These exact model pages also document reference-to-video / subject references.
 REFERENCE_MODELS = {
+    "heygen/heygen-video-1",
     "meta/muse-video-2", "x-ai/grok-imagine-video", "google/gemini-omni-1.2-flash",
     "alibaba/wan-3.0", "alibaba/happywan", "alibaba/happyhorse-1.0", "alibaba/happyhorse-1.1",
     "bytedance/seedance-2.0", "bytedance/seedance-2.0-mini", "bytedance/seedance-2.0-fast",
     "bytedance/seedance-2.5", "bytedance/seedance-2.5-flash",
 }
+
+MIXED_MODELS = {
+    "heygen/heygen-video-1", "google/gemini-omni-1.2-flash", "alibaba/happywan",
+    "bytedance/seedance-2.0", "bytedance/seedance-2.0-mini", "bytedance/seedance-2.0-fast",
+    "bytedance/seedance-2.5", "bytedance/seedance-2.5-flash",
+}
+
+
+def validate_inputs(model, params):
+    mode = params["mode"]
+    count = len(params.get("image_ids") or [])
+    task = params.get("task", "generate")
+    if count and mode not in ("references", "video"):
+        raise ValueError("Select reference images or a video with references.")
+    if count > model.get("max_references", 0):
+        raise ValueError("Too many reference images for this model.")
+    if mode == "video" and count and task not in model.get("mixed_tasks", []):
+        raise ValueError("This model cannot combine images and video for that task.")
+    if params.get("last_image_id"):
+        if mode != "image" or not model.get("last_frame"):
+            raise ValueError("This model cannot use a closing frame with these inputs.")
+        if "gemini-omni" in model["id"] and params["duration"] > 10:
+            raise ValueError("Gemini accepts up to 10 seconds with two frames.")
+    if params.get("audio_id") or params.get("audio_url"):
+        if params.get("audio_id") and params.get("audio_url"):
+            raise ValueError("Choose one audio source.")
+        if (not model.get("audio_reference") or task != "generate" or mode == "image"
+                or params.get("audio") == "off"):
+            raise ValueError("Use a compatible reference model and enable audio. Frames cannot be combined with a track.")
+        if params.get("audio_id") and not model.get("audio_upload"):
+            raise ValueError("This model needs a public HTTPS audio URL.")
+    if params.get("seed") is not None and not model.get("seed"):
+        raise ValueError("Seed is not supported by this model.")
+    if params.get("prompt_enhancement") is not None and not model.get("enhancement"):
+        raise ValueError("Prompt enhancement is not supported by this model.")
+    if params["provider"] == "google" and mode == "video":
+        if params.get("video_url"):
+            raise ValueError("Direct Gemini requires a local MP4.")
+        if task == "extend" and params["duration"] > 10:
+            raise ValueError("Gemini can add up to 10 seconds.")
+    if params["provider"] == "grok" and (mode == "references" or params.get("last_image_id")):
+        if params["resolution"] == "1080p" or (model["id"] == "grok-imagine-video" and params["duration"] > 10):
+            raise ValueError("Grok references support up to 720p and legacy Grok up to 10 seconds.")
+
+
+def image_uri(path):
+    data, mime = encode_image(path)
+    return f"data:{mime};base64,{data}"
 
 
 def reference_limit(model_id, inputs):
@@ -122,6 +171,13 @@ class Catalog:
                 "audio": provider == "grok", "automatic_aspect": provider == "grok",
             } for key, value in source.items()]
             for model in models:
+                if model["id"] in ("grok-imagine-video", "grok-imagine-video-1.5", "gemini-omni-1.2-flash"):
+                    model["modes"].append("references")
+                    model.update(max_references=4, last_frame=model["id"] != "grok-imagine-video")
+                if model["id"] == "gemini-omni-1.2-flash":
+                    model["modes"].append("video")
+                    model.update(tasks=["generate", "edit", "extend"], video_upload=True,
+                                 mixed_tasks=["generate", "edit", "extend"], audio_always=True)
                 if model["id"] == "grok-imagine-video":
                     model["modes"].append("video")
                     model.update(tasks=["edit", "extend"], video_upload=True)
@@ -212,13 +268,22 @@ class Catalog:
                     if not isinstance(name, str) or not name:
                         name = model_id
                     audio_always = model_id.startswith("google/gemini-omni-")
+                    heygen = model_id == "heygen/heygen-video-1"
+                    mixed = model_id in MIXED_MODELS and has_video and max_references and "generate" in tasks
+                    track = "audio" in input_types and (heygen or model_id.startswith("bytedance/seedance-2."))
                     models.append({
                         "id": model_id, "name": name,
                         "durations": durations, "resolutions": resolutions,
                         "aspects": aspects, "modes": modes, "tasks": tasks,
                         "max_references": max_references if "references" in modes else 0,
-                        "video_upload": bool(has_video and audio_always),
-                        "audio_always": audio_always,
+                        "last_frame": "last_frame" in frames and "image" in modes,
+                        "mixed_tasks": ["generate"] if mixed else [],
+                        "audio_reference": track, "audio_upload": track and heygen,
+                        "seed": item.get("seed") is True,
+                        "enhancement": heygen and "prompt_enhancement" in (item.get("allowed_passthrough_parameters") or []),
+                        "rates": item.get("pricing_skus") or {},
+                        "video_upload": has_video and model_id in ("google/gemini-omni-1.2-flash", "google/gemini-omni-1.1-flash"),
+                        "audio_always": audio_always or heygen,
                         "audio": bool(has_audio_toggle and not audio_always),
                         "automatic_aspect": model_id.startswith("x-ai/grok"),
                     })
@@ -249,8 +314,7 @@ class Catalog:
         ):
             if params[key] not in model[allowed]:
                 raise ValueError(f"The selected {key.replace('_', ' ')} is not supported by this model.")
-        if params["mode"] == "references" and len(params["image_ids"]) > model["max_references"]:
-            raise ValueError("Too many reference images for this model.")
+        validate_inputs(model, params)
         if params["provider"] == "google" and params["audio"] == "off":
             raise ValueError("This Google model generates audio automatically.")
         if not model["audio"] and params["audio"] != "auto":
@@ -291,7 +355,8 @@ class Providers:
         self.origin = origin
 
     def submit(self, params: dict, key: str, image: Path | None, job_id: str,
-               references: list[Path] | None = None, video: Path | None = None) -> dict:
+               references: list[Path] | None = None, video: Path | None = None,
+               last_image: Path | None = None, audio_file: Path | None = None) -> dict:
         provider = params["provider"]
         mode = params.get("mode", "text")
         if provider == "grok" and mode == "video":
@@ -312,6 +377,20 @@ class Providers:
             if not isinstance(result.get("request_id"), str) or not result["request_id"]:
                 raise ProviderError("Grok returned no request ID.")
             return {"id": result["request_id"]}
+        if provider == "grok" and (references or last_image):
+            payload = {k: params[k] for k in ("model", "prompt", "duration", "resolution", "aspect_ratio")}
+            if references:
+                payload["reference_images"] = [{"url": image_uri(path)} for path in references]
+            if last_image:
+                payload["image"] = {"url": image_uri(image)}
+                payload["last_frame"] = {"url": image_uri(last_image)}
+            if params["audio"] != "auto":
+                payload["generate_audio"] = params["audio"] == "on"
+            result = request_json("POST", GROK_ORIGIN + "/v1/videos/generations", key, provider,
+                                  payload, timeout=300)
+            if not isinstance(result.get("request_id"), str) or not result["request_id"]:
+                raise ProviderError("Grok returned no request ID.")
+            return {"id": result["request_id"]}
         if provider == "grok":
             client = GrokVideoClient(key)
             request_id = client.create_video(
@@ -321,18 +400,28 @@ class Providers:
             )
             return {"id": request_id}
         if provider == "google":
-            inputs: str | list = params["prompt"]
-            if image:
-                data, mime = encode_image(image)
-                inputs = [{"type": "image", "data": data, "mime_type": mime},
-                          {"type": "text", "text": params["prompt"]}]
-            result = request_json("POST", GOOGLE_ORIGIN + "/v1beta/interactions", key, provider, {
+            media = []
+            if video:
+                media.append({"type": "video", "mime_type": "video/mp4",
+                              "data": base64.b64encode(video.read_bytes()).decode("ascii")})
+            for path in [image, last_image, *(references or [])]:
+                if path:
+                    data, mime = encode_image(path)
+                    media.append({"type": "image", "data": data, "mime_type": mime})
+            inputs = media + [{"type": "text", "text": params["prompt"]}] if media else params["prompt"]
+            payload = {
                 "model": params["model"], "input": inputs,
                 "response_format": {"type": "video", "duration": f'{params["duration"]}s',
                                     "resolution": params["resolution"],
                                     "aspect_ratio": params["aspect_ratio"], "delivery": "uri"},
                 "store": True,
-            }, timeout=1200)
+            }
+            if video or references:
+                task = params.get("task", "generate")
+                payload["generation_config"] = {"video_config": {
+                    "task": "reference_to_video" if task == "generate" else task}}
+            result = request_json("POST", GOOGLE_ORIGIN + "/v1beta/interactions", key, provider,
+                                  payload, timeout=1200)
             if result.get("status") not in (None, "completed"):
                 raise ProviderError("Google did not complete the generation. Check Google AI Studio.")
             part = video_part(result)
@@ -348,6 +437,10 @@ class Providers:
             return {"id": interaction_id, "file_id": match.group(1)}
         payload = {k: params[k] for k in ("model", "prompt", "duration", "resolution", "aspect_ratio")}
         model_id = params["model"]
+        if params.get("seed") is not None:
+            payload["seed"] = params["seed"]
+        if params.get("prompt_enhancement") is not None:
+            payload["provider"] = {"options": {"heygen": {"prompt_enhancement": params["prompt_enhancement"]}}}
         xai_model = model_id.startswith("x-ai/")
         gemini_model = model_id.startswith("google/gemini-omni-")
         task = (params.get("task", "generate") or "generate") if mode == "video" else "generate"
@@ -360,18 +453,14 @@ class Providers:
                 "type": "image_url", "frame_type": "first_frame",
                 "image_url": {"url": f"data:{mime};base64,{encoded}"},
             }]
+            if last_image:
+                payload["frame_images"].append({"type": "image_url", "frame_type": "last_frame",
+                                                "image_url": {"url": image_uri(last_image)}})
             if xai_model:
                 payload.pop("aspect_ratio")
         elif mode == "references":
             if not references:
                 raise ProviderError("No reference images were provided.")
-            payload["input_references"] = []
-            for reference in references:
-                encoded, mime = encode_image(reference)
-                payload["input_references"].append({
-                    "type": "image_url",
-                    "image_url": {"url": f"data:{mime};base64,{encoded}"},
-                })
             if xai_model:
                 payload.pop("aspect_ratio")
         elif mode == "video":
@@ -406,6 +495,15 @@ class Providers:
                 payload.pop("aspect_ratio", None)
                 if task == "edit":
                     payload.pop("duration", None)
+        if references:
+            payload["input_references"] = [
+                {"type": "image_url", "image_url": {"url": image_uri(path)}} for path in references
+            ] + payload.get("input_references", [])
+        audio_url = params.get("audio_url")
+        if audio_file:
+            audio_url = "data:audio/mpeg;base64," + base64.b64encode(audio_file.read_bytes()).decode("ascii")
+        if audio_url:
+            payload.setdefault("input_references", []).append({"type": "audio_url", "audio_url": {"url": audio_url}})
         result = request_json("POST", self.origin + "/api/v1/videos", key, provider,
                               payload, timeout=300 if mode in ("references", "video") else 60,
                               headers={"Idempotency-Key": job_id})

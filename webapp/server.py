@@ -25,7 +25,7 @@ from starlette.middleware.trustedhost import TrustedHostMiddleware
 
 from webapp.jobs import Worker
 from webapp.images import ImageCatalog
-from webapp.media import is_webm, trim_video, validate_grok_clip, validate_video
+from webapp.media import clip_seconds, is_webm, normalize_audio, trim_video, validate_grok_clip, validate_video
 from webapp.providers import Catalog, ProviderError, Providers
 from webapp.storage import DuplicateJob, Store
 
@@ -78,6 +78,11 @@ class Generation(Submission):
     aspect_ratio: str = Field(min_length=1, max_length=20)
     audio: Literal["auto", "on", "off"] = "auto"
     image_id: UploadId | None = None
+    last_image_id: UploadId | None = None
+    audio_id: UploadId | None = None
+    audio_url: str | None = Field(default=None, max_length=2000)
+    seed: int | None = Field(default=None, ge=0, le=2147483647, strict=True)
+    prompt_enhancement: Literal["turbo", "quality", "ultraquality", "disabled"] | None = None
     image_ids: list[UploadId] = Field(default_factory=list, max_length=4)
     video_id: UploadId | None = None
     video_url: str | None = Field(default=None, max_length=2000)
@@ -176,7 +181,19 @@ def save_video(store: Store, user_id: str, content: bytes):
         destination.unlink(missing_ok=True)
         raise
     return {"id": video_id, "url": f"/api/uploads/{video_id}", "kind": "video",
-            "mime": mime, "bytes": len(content)}
+            "mime": mime, "bytes": len(content), "seconds": clip_seconds(destination)}
+
+
+def save_audio(store, user_id, content):
+    audio_id = uuid.uuid4().hex
+    destination = store.root / "uploads" / (audio_id + ".mp3")
+    try:
+        normalize_audio(content, destination)
+        store.add_upload(user_id, audio_id, destination.name, "audio/mpeg")
+    except Exception:
+        destination.unlink(missing_ok=True)
+        raise
+    return {"id": audio_id, "url": f"/api/uploads/{audio_id}", "kind": "audio"}
 
 
 def create_app(data_dir: Path | None = None, *, start_worker: bool = True,
@@ -239,14 +256,14 @@ def create_app(data_dir: Path | None = None, *, start_worker: bool = True,
             length = request.headers.get("content-length")
             if path == "/api/uploads/videos":
                 limit = MAX_VIDEO
-            elif path == "/api/uploads":
+            elif path in ("/api/uploads", "/api/uploads/audio"):
                 limit = MAX_UPLOAD
             else:
                 limit = 64 * 1024
             if length and (not length.isdigit() or int(length) > limit):
                 return reject("The upload or request is too large.", 413, path)
             # JSON requests are bounded even when sent with chunked transfer.
-            if path not in ("/api/uploads", "/api/uploads/videos"):
+            if path not in ("/api/uploads", "/api/uploads/videos", "/api/uploads/audio"):
                 chunks = bytearray()
                 async for chunk in request.stream():
                     chunks.extend(chunk)
@@ -352,6 +369,15 @@ def create_app(data_dir: Path | None = None, *, start_worker: bool = True,
                 raise HTTPException(413, "Choose an image smaller than 20 MB.")
         return await run_in_threadpool(save_image, store, user["id"], bytes(content))
 
+    @app.post("/api/uploads/audio", status_code=201)
+    async def upload_audio(request: Request, user=Depends(current_user)):
+        content = bytearray()
+        async for chunk in request.stream():
+            content.extend(chunk)
+            if len(content) > MAX_UPLOAD:
+                raise HTTPException(413, "Choose audio up to 20 MB.")
+        return await run_in_threadpool(save_audio, store, user["id"], bytes(content))
+
     @app.post("/api/uploads/videos", status_code=201)
     async def upload_video(request: Request, user=Depends(current_user)):
         content = bytearray()
@@ -385,19 +411,25 @@ def create_app(data_dir: Path | None = None, *, start_worker: bool = True,
         params["image_ids"] = list(dict.fromkeys(params["image_ids"]))
         params["video_url"] = (params.get("video_url") or "").strip() or None
         mode = params["mode"]
-        if mode != "image":
-            params["image_id"] = None
-        if mode != "references":
-            params["image_ids"] = []
-        if mode != "video":
-            params["video_id"] = None
-            params["video_url"] = None
-            params["task"] = "generate"
+        if mode != "image" and body.image_id:
+            raise ValueError("Use reference images to combine a picture with video.")
+        params["audio_url"] = (body.audio_url or "").strip() or None
+        if params["audio_url"]:
+            try:
+                validate_video_url(params["audio_url"])
+            except ValueError:
+                raise ValueError("Enter a public HTTPS audio URL.") from None
+        if body.audio_id and body.audio_id == body.video_id:
+            raise ValueError("Choose separate audio and video files.")
+        if mode != "video" and (body.video_id or params["video_url"] or body.task != "generate"):
+            raise ValueError("Choose video mode for a video source or editing task.")
         model = catalog.validate(params)
         if mode == "image":
             upload = store.upload(user["id"], params["image_id"]) if params["image_id"] else None
             if not upload or not upload["mime"].startswith("image/"):
                 raise ValueError("Upload a source image first.")
+            if body.last_image_id:
+                check_images(user["id"], [body.image_id, body.last_image_id], model)
             if model.get("automatic_aspect"):
                 try:
                     with Image.open(store.root / "uploads" / upload["filename"]) as source:
@@ -409,6 +441,7 @@ def create_app(data_dir: Path | None = None, *, start_worker: bool = True,
                 raise ValueError("Upload between 1 and 4 reference images.")
             check_images(user["id"], params["image_ids"], model)
         elif mode == "video":
+            check_images(user["id"], params["image_ids"], model)
             if params["video_id"] and params["video_url"]:
                 raise ValueError("Choose either an uploaded video or a public video URL.")
             if params["video_url"]:
@@ -417,10 +450,31 @@ def create_app(data_dir: Path | None = None, *, start_worker: bool = True,
                 upload = store.upload(user["id"], params["video_id"])
                 if not upload or not upload["mime"].startswith("video/"):
                     raise ValueError("Upload a reference video first.")
+                params["clip_mime"] = upload["mime"]
+                params["clip_seconds"] = clip_seconds(store.root / "uploads" / upload["filename"])
                 if body.provider == "grok":
                     validate_grok_clip(store.root / "uploads" / upload["filename"], body.task)
+                if body.provider == "google":
+                    path = store.root / "uploads" / upload["filename"]
+                    seconds = params["clip_seconds"]
+                    maximum = 3 if body.task == "generate" else 15
+                    if path.suffix != ".mp4" or not seconds or seconds > maximum:
+                        raise ValueError(f"Use an MP4 up to {maximum} seconds for this Gemini task.")
             elif not params["video_url"]:
                 raise ValueError("Upload a video or paste a public HTTPS video URL first.")
+        ids = store._upload_ids(params)
+        if len(ids) > 1:
+            total = 0
+            for identifier in ids:
+                source = store.upload(user["id"], identifier)
+                if not source:
+                    raise ValueError("Upload missing media again.")
+                try:
+                    total += (store.root / "uploads" / source["filename"]).stat().st_size
+                except OSError:
+                    raise ValueError("A source is missing.") from None
+            if total > 70 * 1024 * 1024:
+                raise ValueError("Use less than 70 MB of combined media or trim the video.")
         job_id = store.create_job(user["id"], params)
         worker.wakeup.set()
         return store.public_job(store.job(user["id"], job_id))
@@ -512,6 +566,14 @@ def create_app(data_dir: Path | None = None, *, start_worker: bool = True,
 
     @app.post("/api/jobs/{job_id}/source", status_code=201)
     def reuse_image(job_id: str, user=Depends(current_user)):
+        job = owned_job(user, job_id)
+        if job["params"].get("output") != "image":
+            if job["state"] != "completed" or not job["filename"]:
+                raise HTTPException(404, "Video not ready.")
+            path = store.root / "videos" / job["filename"]
+            if not path.is_file() or path.stat().st_size > MAX_VIDEO:
+                raise ValueError("Choose a saved clip up to 50 MB.")
+            return save_video(store, user["id"], path.read_bytes())
         return save_image(store, user["id"], saved_image(user, job_id).read_bytes(), library_copy=True)
 
     app.mount("/static", StaticFiles(directory=STATIC), name="static")

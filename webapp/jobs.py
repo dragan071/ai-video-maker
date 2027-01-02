@@ -63,6 +63,8 @@ class Worker:
             params = job["params"].copy()
             if not remote and params.get("encrypted_url"):
                 params["video_url"] = self.store.decrypt(params.pop("encrypted_url"))
+            if not remote and params.get("encrypted_audio"):
+                params["audio_url"] = self.store.decrypt(params.pop("encrypted_audio"))
             if params.get("output") == "image":
                 paths = []
                 for upload_id in params["image_ids"]:
@@ -88,20 +90,27 @@ class Worker:
                     if not upload:
                         raise ProviderError("The source image is no longer available.")
                     image = self.store.root / "uploads" / upload["filename"]
-                elif mode == "references":
+                if mode in ("references", "video"):
                     for upload_id in params.get("image_ids") or []:
                         upload = self.store.upload(job["user_id"], upload_id)
                         if not upload:
                             raise ProviderError("A reference image is no longer available.")
                         references.append(self.store.root / "uploads" / upload["filename"])
-                elif mode == "video" and params.get("video_id"):
+                if mode == "video" and params.get("video_id"):
                     upload = self.store.upload(job["user_id"], params["video_id"])
                     if not upload or not upload["mime"].startswith("video/"):
                         raise ProviderError("The reference video is no longer available.")
                     video = self.store.root / "uploads" / upload["filename"]
+                extra = {}
+                for field, argument in (("last_image_id", "last_image"), ("audio_id", "audio_file")):
+                    if params.get(field):
+                        upload = self.store.upload(job["user_id"], params[field])
+                        if not upload:
+                            raise ProviderError("An input is no longer available.")
+                        extra[argument] = self.store.root / "uploads" / upload["filename"]
                 self.store.update_job(job_id, message="Submitting to provider")
                 remote = self.providers.submit(params, key, image, job_id,
-                                               references=references, video=video)
+                                               references=references, video=video, **extra)
                 self.store.update_job(job_id, remote=remote)
             self.store.update_job(job_id, state="running", message="Generating your video")
             deadline = time.monotonic() + 30 * 60

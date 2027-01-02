@@ -119,22 +119,18 @@ function supportsMode(model, mode) {
 }
 function requestMode() {
   if (state.output === "image") return state.mode;
-  if (state.mode !== "image") return state.mode;
-  const modes = currentModel()?.modes || [];
-  return state.images.length > 1 || !modes.includes("image") ||
-    (modes.includes("references") && $("#as-reference").checked) ? "references" : "image";
+  return videoMode(currentModel());
 }
 function imageLimit() {
+  if (state.output === "video") return 4;
   return Math.max(1, ...state.models.map(model => model.max_references || 0));
 }
 function syncImages() {
   const count = state.images.length;
-  const modes = currentModel()?.modes || [];
   const limit = imageLimit();
   $("#images-file").multiple = limit > 1;
   $("#images-zone").hidden = count >= limit;
   if (state.output === "image") {
-    $("#reference-choice").hidden = true;
     const model = currentModel();
     const required = Math.max(1, model?.min_references || 0);
     $("#images-hint").textContent = count > (model?.max_references || 0)
@@ -146,11 +142,8 @@ function syncImages() {
     if (limits.max_pixels) $("#images-hint").textContent += ` Up to ${limits.max_pixels.toLocaleString()} pixels.`;
     return;
   }
-  $("#reference-choice").hidden = count !== 1 || !modes.includes("image") || !modes.includes("references");
-  $("#images-hint").textContent = !count
-    ? limit > 1 ? `One image sets the first frame when supported. Add up to ${limit} for references.` : "This provider accepts one image."
-    : !modes.includes(requestMode()) || count > limit ? "Choose a model with reference support on OpenRouter or remove extra images."
-    : requestMode() === "image" ? "Using this image as the first frame."
+  $("#images-hint").textContent = !count ? "Add up to four images. Choose Frames for a specific start and end."
+    : frameMode(currentModel()) ? "Image 1 starts the video. Optional Image 2 ends it."
     : `Using ${count} reference image${count === 1 ? "" : "s"} to guide the scene.`;
 }
 function syncModeUI() {
@@ -166,10 +159,13 @@ function syncModeUI() {
   $("#preview-tip p").textContent = still ? "Describe the subject, composition and light. Paste a copied image to start editing."
     : "Start with a short clip to explore a look. Give the camera one clear direction.";
   if (!state.selected) $("#preview-empty p").textContent = still ? "Your generated image will appear here." : "Your generated video will appear here, ready to play.";
-  $("#images-section").hidden = state.mode !== "image";
+  $(".segmented").hidden = !still;
+  $("#source-tools").hidden = $("#match-tools").hidden = still;
+  $("#role-row").hidden = still;
+  $("#images-section").hidden = still ? state.mode !== "image" : !inputs.images;
   $("#video-section").hidden = state.mode !== "video";
   $("#video-task-row").hidden = state.mode !== "video";
-  $("#video-url").disabled = state.mode !== "video";
+  syncInputPanels();
   const copy = still ? {
     text: ["A sunlit pottery studio overlooking the sea, photographed on film…", "Describe your image, or paste a copied image to edit it."],
     image: ["Change the lighting to golden hour. Keep the composition and details…", "The original image will stay unchanged."]
@@ -185,10 +181,21 @@ function syncModeUI() {
   };
   $("#prompt").placeholder = copy[requestMode()][0];
   $("#prompt-hint").textContent = copy[requestMode()][1];
+  if (!still && inputs.images && inputs.video) {
+    $("#prompt").placeholder = "Keep the character and clothing from Image 1. Follow the movement and camera angle of the reference video…";
+    $("#prompt-hint").textContent = "Describe which details come from the images and which motion to follow. Exact motion transfer depends on the model.";
+  }
 }
 async function setOutput(output, mode = "text") {
   state.selected = null;
   state.output = output;
+  if (output === "video") {
+    if (mode === "image") {
+      inputs.images = true; inputs.video = inputs.track = false;
+      $("#image-role").value = "frames";
+    }
+    mode = composerMode();
+  }
   state.models = [];
   $("#duration").disabled = output === "image";
   $("#audio").disabled = output === "image";
@@ -217,7 +224,7 @@ function setMode(mode) {
   syncModeUI();
   renderModels();
 }
-async function loadModels(refresh = false) {
+async function loadModels(refresh = false, target = null) {
   clearModelSearch();
   const sequence = ++modelsRequest;
   const provider = $("#provider").value;
@@ -229,7 +236,7 @@ async function loadModels(refresh = false) {
     if (sequence !== modelsRequest || !state.user) return;
     state.models = result.models;
     $("#model-note").textContent = result.stale ? "Using the last saved catalog. Refresh models when your connection is back." : "Options follow the selected model's capabilities.";
-    renderModels();
+    renderModels(target);
   } catch (error) {
     if (sequence !== modelsRequest) return;
     state.models = [];
@@ -239,18 +246,19 @@ async function loadModels(refresh = false) {
     if (sequence === modelsRequest) { state.loading = false; updateModeButtons(); updateGenerate(); }
   }
 }
-function renderModels() {
+function renderModels(target = null) {
   clearModelSearch();
-  let models = state.models.filter(model => supportsMode(model, state.mode));
-  if (state.mode === "image" && state.images.length > 1) {
+  const still = state.output === "image";
+  let models = state.models.filter(model => !still || supportsMode(model, state.mode));
+  if (still && state.mode === "image" && state.images.length > 1) {
     const compatible = models.filter(model => model.max_references >= state.images.length);
     if (compatible.length) models = compatible;
   }
-  if (!models.length && state.models.length) {
+  if (still && !models.length && state.models.length) {
     const fallback = ["text", "image", "video"].find(mode => state.models.some(model => supportsMode(model, mode)));
     if (fallback && fallback !== state.mode) { setMode(fallback); return; }
   }
-  const previous = $("#model").value || preferences().model;
+  const previous = target || $("#model").value || preferences().model;
   if (!models.length) {
     $("#model").replaceChildren(new Option("No models for this mode", ""));
     $("#model-note").textContent = state.loading ? "Loading model capabilities…" : "No models support this mode with the selected provider.";
@@ -260,7 +268,7 @@ function renderModels() {
   $("#model").replaceChildren(...models.map(model => new Option(model.name, model.id)));
   if (models.some(model => model.id === previous)) $("#model").value = previous;
   else {
-    const preferred = (state.mode === "video" ? models.find(model => model.video_upload && model.id.includes("1.2"))
+    const preferred = (state.mode === "video" ? models.find(model => model.video_upload && model.id.includes("1.2")) || models.find(model => model.video_upload)
       : models.find(model => model.id.includes(state.output === "image" ? "gemini-nano-banana-3" : "grok-imagine-video-1.5-lite"))) || models[0];
     if (preferred) $("#model").value = preferred.id;
   }
@@ -297,13 +305,6 @@ function renderOptions() {
   const label = value => value === "default" ? "Model default" : value;
   fillSelect("#resolution", model.resolutions, $("#resolution").value || saved.resolution || (still ? "1K" : "720p"), label);
   fillSelect("#aspect", model.aspects, $("#aspect").value || saved.aspect || (still ? "1:1" : "16:9"), label);
-  if (state.mode === "video") {
-    const tasks = Array.isArray(model.tasks) && model.tasks.length ? model.tasks : ["generate"];
-    const preferred = [$("#task").value, saved.task].find(task => task && tasks.includes(task));
-    const task = preferred || (tasks.includes("generate") ? "generate" : tasks[0]);
-    fillSelect("#task", tasks, task, value => taskNames[value] || value);
-    $("#task").disabled = tasks.length < 2;
-  }
   updateOptionControls();
 }
 function previewAspect(aspect) {
@@ -325,10 +326,11 @@ function updateOptionControls() {
   const task = state.mode === "video" ? $("#task").value : "generate";
   const directGrok = state.mode === "video" && $("#provider").value === "grok";
   const xaiTask = state.mode === "video" && (directGrok || model.id.startsWith("x-ai/")) && ["edit", "extend"].includes(task);
-  const autoAspect = xaiTask || (model.automatic_aspect && state.mode === "image");
+  const autoAspect = xaiTask || (model.automatic_aspect && state.mode === "image" &&
+    ($("#provider").value !== "grok" || (requestMode() === "image" && state.images.length < 2)));
   $("#aspect").disabled = autoAspect;
   syncModeUI();
-  if (state.mode === "image") syncImages();
+  if (!$("#images-section").hidden) syncImages();
   if (!state.selected) {
     const source = autoAspect && requestMode() === "image" && state.images[0];
     previewAspect(source ? `${source.width}:${source.height}` : $("#aspect").value);
@@ -336,9 +338,6 @@ function updateOptionControls() {
   const option = $("#aspect").selectedOptions[0];
   if (option) option.textContent = !autoAspect ? (option.value === "default" ? "Model default" : option.value)
     : requestMode() === "image" ? "From image" : state.mode === "video" ? "From video" : "Automatic";
-  if (directGrok && task === "extend") {
-    fillSelect("#duration", model.durations.filter(v => v >= 2 && v <= 10), $("#duration").value, value => `${value}s`);
-  }
   $("#duration").disabled = state.output === "image" || (xaiTask && task === "edit");
   $("#resolution").disabled = xaiTask;
   const audioLocked = !model.audio || Boolean(model.audio_always) || xaiTask;
@@ -349,46 +348,32 @@ function updateOptionControls() {
     $("#task-hint").textContent = taskHints[task] || "";
     updateVideoSourceUI(model);
   }
+  syncAdvanced(model);
   updateGenerate();
 }
 function updateVideoSourceUI(model) {
-  const uploadAllowed = Boolean(model && model.video_upload);
-  const direct = $("#provider").value === "grok";
-  if (uploadAllowed && state.video) $("#video-url").value = "";
-  $("#local-video").hidden = uploadAllowed || !state.models.some(item => item.video_upload);
-  $("#video-file").accept = direct ? "video/mp4" : "video/mp4,video/webm";
-  $("#video-zone span:last-of-type").textContent = direct ? "MP4 · up to 50 MB" : "MP4 or WebM · up to 50 MB";
-  $("#video-upload-block").hidden = !uploadAllowed;
-  if (!uploadAllowed) $("#video-source-preview").pause();
-  $("#video-hint").textContent = direct
+  const provider = $("#provider").value;
+  $("#video-hint").textContent = provider === "grok"
     ? `Upload an MP4 (H.264, H.265 or AV1) or paste its HTTPS URL. ${$("#task").value === "edit" ? "Edit: up to 8.7 seconds." : "Extend: source 2–15 seconds, add 2–10 seconds."}`
-    : uploadAllowed
-    ? "Upload a local clip (Gemini Omni) or paste a public HTTPS video URL. Large uploads can take a moment."
-    : "This model needs a public HTTPS video URL." + (state.video ? " Your local clip is kept for compatible models." : " Select Gemini Omni for local files.");
+    : provider === "google" ? "Direct Gemini: local MP4 up to 3s for reference or 15s for edit / extend. Regional restrictions apply."
+    : model.video_upload ? "Gemini Omni accepts local video or a public HTTPS link."
+    : "This OpenRouter model needs a public HTTPS link. Local files are never made public.";
 }
-$("#local-video").addEventListener("click", () => {
-  const model = state.models.find(m => m.video_upload && m.id.includes("1.2")) || state.models.find(m => m.video_upload);
-  if (model) { $("#model").value = model.id; renderOptions(); $("#video-file").focus(); }
-});
 function updateGenerate() {
   const provider = $("#provider").value;
   const model = currentModel();
-  const modeReady = state.mode === "image"
-    ? state.images.length > 0 && !state.imageUploading && model?.modes.includes(requestMode())
-      && (state.output === "image" ? state.images.length >= model.min_references && state.images.length <= model.max_references
-        : requestMode() !== "references" || state.images.length <= model.max_references)
-    : state.mode === "video" ? !state.videoUploading && (Boolean(model?.video_upload && state.video) || Boolean($("#video-url").value.trim()))
-    : true;
+  const modeReady = state.output === "video" ? playgroundReady(model, provider)
+    : state.mode === "text" || (state.images.length > 0 && !state.imageUploading && model?.modes.includes("image")
+      && state.images.length >= model.min_references && state.images.length <= model.max_references);
   $("#key-notice").hidden = Boolean(state.keys[provider]);
   $("#generate").disabled = state.sending || state.loading || !model || !state.keys[provider] || !modeReady;
 }
 $$("[data-mode]").forEach(button => button.addEventListener("click", () => {
   if (!button.disabled) setMode(button.dataset.mode);
 }));
-$("#provider").addEventListener("change", () => { ["#duration", "#resolution", "#aspect"].forEach(id => $(id).replaceChildren()); loadModels(); });
+$("#provider").addEventListener("change", () => loadModels());
 $("#model").addEventListener("change", () => { clearModelSearch(); renderOptions(); savePreferences(); });
-$("#as-reference").addEventListener("change", updateOptionControls);
-$("#task").addEventListener("change", () => { updateOptionControls(); savePreferences(); });
+$("#task").addEventListener("change", () => { renderOptions(); savePreferences(); });
 ["#duration", "#resolution", "#aspect"].forEach(id => $(id).addEventListener("change", () => { savePreferences(); updateOptionControls(); }));
 $("#prompt").addEventListener("input", () => { $("#prompt-count").textContent = `${$("#prompt").value.length.toLocaleString()} / 10,000`; });
 function hasFileDrag(event) {
@@ -422,19 +407,15 @@ function bindDropTarget(target, accepts, onDrop) {
   return clear;
 }
 const clearImageDrop = bindDropTarget($("#create-form"),
-  () => state.mode !== "video",
-  files => addImages(files));
-const clearVideoDrop = bindDropTarget($("#video-zone"),
-  () => state.mode === "video" && $("#video-upload-block").hidden === false,
-  files => uploadVideo(files[0]));
+  () => true, files => dropMedia(files));
 window.addEventListener("dragover", event => { if (hasFileDrag(event)) event.preventDefault(); });
 window.addEventListener("drop", event => {
   if (!hasFileDrag(event)) return;
-  event.preventDefault(); clearImageDrop(); clearVideoDrop();
+  event.preventDefault(); clearImageDrop();
 });
 function renderImages() {
   const list = $("#images-preview");
-  list.replaceChildren(...state.images.map(image => {
+  list.replaceChildren(...state.images.map((image, index) => {
     const item = element("div", undefined, "reference-item");
     const img = document.createElement("img");
     img.src = image.url; img.alt = image.name;
@@ -442,27 +423,33 @@ function renderImages() {
     remove.type = "button"; remove.setAttribute("aria-label", `Remove ${image.name}`);
     remove.addEventListener("click", () => {
       state.images = state.images.filter(entry => entry.id !== image.id);
-      if (!state.images.length) $("#as-reference").checked = false;
+      if (!state.images.length) $("#image-role").value = "auto";
       renderImages();
     });
-    const label = element("small", image.name); label.title = image.name;
+    const label = element("small", `Image ${index + 1} · ${image.name}`); label.title = image.name;
     item.append(img, remove, label);
+    if (index) item.append(action("← Move earlier", () => {
+      [state.images[index - 1], state.images[index]] = [state.images[index], state.images[index - 1]];
+      renderImages();
+    }, "reorder"));
     return item;
   }));
   list.hidden = !state.images.length;
-  if (state.mode === "image") renderModels();
+  if (state.output === "video") refreshInputs();
+  else if (state.mode === "image") renderModels();
 }
 async function addImages(files) {
   const incoming = Array.from(files || []);
   if (!incoming.length || state.imageUploading) return;
-  if (state.loading || !state.models.length) return toast("Wait for models to load.", true);
+  if (state.output === "image" && (state.loading || !state.models.length)) return toast("Wait for models to load.", true);
   const limit = imageLimit();
   const available = limit - state.images.length;
   if (limit === 1 && incoming.length > available) return toast("Use OpenRouter for multiple images, or select one image.", true);
   if (available <= 0) return toast(`You can add up to ${limit} images.`, true);
   if (incoming.length > available) toast(`Only ${available} more image(s) can be added.`, true);
   const selected = incoming.slice(0, available);
-  if (state.mode === "text") setMode("image");
+  if (state.output === "video") { inputs.images = true; refreshInputs(); }
+  else if (state.mode === "text") setMode("image");
   const sequence = ++uploadRequest;
   state.imageUploading = true; $("#images-file").disabled = true; updateGenerate();
   try {
@@ -496,7 +483,6 @@ document.addEventListener("paste", event => {
   const images = Array.from(event.clipboardData?.files || []).filter(file => file.type.startsWith("image/"));
   if (!images.length) return;
   event.preventDefault();
-  if (state.mode === "video") setMode("image");
   addImages(images);
 });
 let originalClip = null, trimStop = null;
@@ -504,8 +490,10 @@ $("#trim-form").addEventListener("submit", event => event.preventDefault());
 function clearVideoSelection() {
   videoRequest++;
   originalClip = null; trimStop = null;
+  $("#extract-source").hidden = true;
   $("#trim-controls").hidden = true; $("#trim-controls").open = false;
   state.video = null; state.videoUploading = false;
+  state.clip = null;
   const input = $("#video-file"); input.value = ""; input.disabled = false;
   const preview = $("#video-source-preview");
   if (preview.hasAttribute("src")) { preview.pause(); preview.removeAttribute("src"); preview.load(); }
@@ -515,6 +503,8 @@ function clearVideoSelection() {
 }
 function selectClip(result, name) {
   state.video = result.id;
+  state.clip = result;
+  $("#extract-source").hidden = false;
   trimStop = null;
   $("#video-source-preview").src = result.url;
   $("#video-name").textContent = name;
@@ -548,7 +538,7 @@ $("#preview-trim").addEventListener("click", async () => {
   catch { toast("This browser cannot preview the source clip.", true); }
 });
 $("#restore-clip").addEventListener("click", () => {
-  if (!state.videoUploading && originalClip) selectClip(originalClip, originalClip.name);
+  if (!state.videoUploading && originalClip) { selectClip(originalClip, originalClip.name); refreshInputs(); }
 });
 $("#apply-trim").addEventListener("click", async () => {
   const range = trimRange(); if (!range || !state.video || state.videoUploading) return;
@@ -566,10 +556,10 @@ $("#apply-trim").addEventListener("click", async () => {
   }
 });
 async function uploadVideo(file) {
-  if (!file) return;
+  if (!file || state.videoUploading) return;
   if (file.size > 50 * 1024 * 1024) return toast("Choose a video smaller than 50 MB.", true);
   const sequence = ++videoRequest;
-  state.videoUploading = true; state.video = null; $("#video-url").value = "";
+  state.videoUploading = true;
   $("#video-zone strong").textContent = "Uploading video…"; $("#video-file").disabled = true;
   updateGenerate();
   try {
@@ -590,7 +580,6 @@ async function uploadVideo(file) {
 $("#video-file").addEventListener("change", event => uploadVideo(event.target.files[0]));
 $("#remove-video").addEventListener("click", clearVideoSelection);
 $("#video-url").addEventListener("input", () => {
-  if (currentModel()?.video_upload && $("#video-url").value.trim() && (state.video || state.videoUploading)) clearVideoSelection();
   updateGenerate();
 });
 let pendingSubmission = null;
@@ -624,7 +613,7 @@ $("#create-form").addEventListener("submit", async event => {
   state.sending = true; updateGenerate();
   try {
     const still = state.output === "image";
-    const local = state.mode === "video" && currentModel().video_upload && state.video;
+    const local = state.mode === "video" && $("#video-kind").value === "file" && state.video;
     const job = await submitJob(still ? "/api/images/jobs" : "/api/jobs", {
       provider: $("#provider").value, model: $("#model").value, mode,
       prompt: $("#prompt").value,
@@ -633,7 +622,9 @@ $("#create-form").addEventListener("submit", async event => {
       duration: Number($("#duration").value),
       audio: $("#audio").value,
       image_id: mode === "image" ? state.images[0].id : null,
-      image_ids: mode === "references" ? state.images.map(item => item.id) : [],
+      image_ids: inputs.images && mode !== "image" ? state.images.map(item => item.id) : [],
+      last_image_id: mode === "image" ? state.images[1]?.id || null : null,
+      ...advancedPayload(),
       video_id: local || null,
       video_url: state.mode === "video" && !local ? $("#video-url").value.trim() : null,
       task: state.mode === "video" ? ($("#task").value || "generate") : "generate"
@@ -656,9 +647,10 @@ function forgetUploads(ids) {
   const removed = new Set(ids);
   if (removed.has(state.video)) clearVideoSelection();
   else if (removed.has(originalClip?.id)) { originalClip = null; $("#restore-clip").hidden = true; }
+  if (removed.has(inputs.audio?.id)) clearTrack();
   if (state.images.some(image => removed.has(image.id))) {
     state.images = state.images.filter(image => !removed.has(image.id));
-    if (!state.images.length) $("#as-reference").checked = false;
+    if (!state.images.length) $("#image-role").value = "auto";
     renderImages();
   }
 }
@@ -692,7 +684,7 @@ function actionsFor(job, includePreview = false) {
       const source = await api(`/api/jobs/${job.id}/source`, {method:"POST"});
       if (source.resized) toast(`Edit copy resized to ${source.width} × ${source.height} to fit 20 MB. Original unchanged.`);
       state.images = [{...source, name:`image_${job.id.slice(0,8)}.png`}];
-      $("#as-reference").checked = false;
+      $("#image-role").value = "auto";
       location.hash = "create"; navigate();
       $("#prompt").value = ""; $("#prompt").dispatchEvent(new Event("input"));
       const loading = setOutput(output, "image");
@@ -709,8 +701,10 @@ function actionsFor(job, includePreview = false) {
     }
   }
   if (job.has_video) {
+    if (!includePreview) row.append(action("Extract frame", () => extractFrame($("#result-video"))));
     const link = element("a", "Download ↓"); link.href = `/api/jobs/${job.id}/video?download=true`; link.setAttribute("download", ""); row.append(link);
   }
+  if (includePreview) row.append(action("Reuse settings", () => reuseSettings(job)));
   if (job.can_resume) row.append(action("Resume", async () => { await api(`/api/jobs/${job.id}/resume`, {method:"POST"}); await pollJobs(); toast("Checking the existing request. No new generation submitted."); }));
   if (!["queued", "submitting", "running", "downloading"].includes(job.state)) row.append(action("Delete", async () => {
     if (!confirm("Delete this job and its saved result from your studio?")) return;
@@ -908,11 +902,13 @@ function renderKeys(preserveInputs = false) {
   focused?.focus({preventScroll: true});
 }
 function resetUploads() {
+  inputs.images = inputs.video = inputs.track = false;
+  clearTrack(); $("#track-url").value = "";
   uploadRequest++; videoRequest++;
   state.images = [];
   state.imageUploading = false;
   $("#images-file").value = ""; $("#images-file").disabled = false;
-  $("#as-reference").checked = false;
+  $("#image-role").value = "auto";
   $("#images-zone strong").textContent = "Choose, drop or paste images";
   renderImages();
   $("#video-url").value = "";
@@ -944,10 +940,11 @@ $("#refresh-models").addEventListener("click", async event => {
     const [videos, images] = await Promise.all([
       api("/api/models/openrouter?refresh=true"), api("/api/images/models/openrouter?refresh=true")
     ]);
+    catalogs = null; $("#match-panel").hidden = true;
     toast(videos.stale || images.stale ? "Using a saved catalog; refresh later." : `${videos.models.length} video and ${images.models.length} image models refreshed.`);
     if ($("#provider").value === "openrouter") await loadModels();
   }
   catch(error) { toast(error.message, true); }
   finally { event.target.disabled = false; }
 });
-boot();
+window.addEventListener("DOMContentLoaded", boot);

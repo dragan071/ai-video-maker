@@ -10,6 +10,36 @@ from pathlib import Path
 _slots = threading.BoundedSemaphore(2)
 
 
+def normalize_audio(content: bytes, output: Path):
+    """Accept audio containers only; decode to a bounded, metadata-free MP3."""
+    with tempfile.TemporaryDirectory(dir=output.parent) as folder:
+        source = Path(folder) / "source"
+        source.write_bytes(content)
+        cmd = ["ffmpeg", "-nostdin", "-v", "error", "-xerror", "-abort_on", "empty_output",
+               "-protocol_whitelist", "file", "-format_whitelist", "mp3,wav,flac,ogg,aac,mov,matroska",
+               "-i", str(source), "-map", "0:a:0", "-map_metadata", "-1", "-map_chapters", "-1",
+               "-ac", "2", "-ar", "44100", "-c:a", "libmp3lame", "-b:a", "160k",
+               "-fs", "10000000", str(output)]
+        try:
+            with _slots:
+                subprocess.run(cmd, check=True, timeout=45, stderr=subprocess.DEVNULL)
+            if output.stat().st_size >= 9_990_000:
+                raise ValueError("Choose a shorter audio track.")
+        except (OSError, subprocess.SubprocessError):
+            raise ValueError("Cannot decode this audio. Try MP3, WAV or FLAC.") from None
+
+
+def clip_seconds(path: Path):
+    try:
+        raw = subprocess.check_output(["ffprobe", "-v", "error", "-protocol_whitelist", "file",
+            "-f", "mov" if path.suffix == ".mp4" else "matroska", "-show_entries", "format=duration",
+            "-of", "csv=p=0", str(path)], timeout=12, stderr=subprocess.DEVNULL)
+        duration = float(raw)
+        return duration if 0 < duration < 1e6 else None
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return None
+
+
 def trim_video(path: Path, start: float, end: float, limit: int):
     """Create a bounded MP4 excerpt without replacing the uploaded source."""
     if not 0.1 <= end - start <= 300:
